@@ -10,7 +10,7 @@ services:
             - ./Caddyfile:/etc/caddy/Caddyfile
 
     3xui:
-        # pinned 2026-11-02: 3x-ui v3.11.0 (matches external/3x-ui submodule), digest from ghcr API.
+        # pinned 2026-11-02: 3x-ui v3.11.0, digest from ghcr API.
         image: ghcr.io/mhsanaei/3x-ui:v3.11.0@sha256:1628adbd9bed680d25d6f714bef4a20f132105f4612ea294952f6665dad32e5b
         container_name: 3xui_app
         restart: unless-stopped
