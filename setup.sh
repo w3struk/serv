@@ -355,8 +355,7 @@ build_xhttp_payload() {
                 network: "xhttp",
                 security: "none",
                 sockopt: {acceptProxyProtocol: true, trustedXForwardedFor: ["127.0.0.1/32"]},
-                xhttpSettings: xhttp_settings,
-                finalmask: {}
+                xhttpSettings: xhttp_settings
             } | tojson),
             sniffing: ({
                 enabled: true,

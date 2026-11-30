@@ -38,7 +38,7 @@ cd /opt/serv
 - Зарегистрированный и делегированный домен, например `mydomain.com`, который указывает на ваш VPS.
 - VPS с root-доступом.
 - Docker и Docker Compose.
-- Серверная часть рассчитана на **3x-ui v3.11.0** (закреплённый образ) и **Xray-core v26.10.21** (с поддержкой `vlessenc`).
+- Серверная часть рассчитана на **3x-ui v3.12.0** (закреплённый образ) и **Xray-core v26.11.9** (с поддержкой `vlessenc`).
 - Клиент должен быть совместим с **Xray-core v26.6.22** и поддерживать:
   - **VLESS Encryption**;
   - **XHTTP**;
@@ -170,8 +170,8 @@ bash <(wget -qO- https://raw.githubusercontent.com/w3struk/serv/main/setup.sh)
 # Перезапуск всех сервисов и просмотр логов
 docker compose down && docker compose up -d && docker compose logs -f
 
-# Обновление 3x-ui до последней версии
-docker compose down 3xui && docker pull ghcr.io/mhsanaei/3x-ui:latest && docker compose up -d 3xui
+# Обновление 3x-ui до версии, закреплённой в docker-compose.yml
+git pull && docker compose pull 3xui && docker compose up -d 3xui
 
 docker ps               # список контейнеров
 docker system prune -a  # очистка всех неиспользуемых данных Docker

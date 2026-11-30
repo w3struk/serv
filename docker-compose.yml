@@ -1,7 +1,7 @@
 services:
     caddy:
-        # pinned 2026-09-22: caddy 2.11.4 (latest stable 2.x), digest from Docker Hub library/caddy.
-        image: caddy:2.11.4@sha256:040e9f7480b80b6d4a7e5013a21159b950a63dcbdb956e38abe2387fb28d9ec0
+        # pinned 2026-11-30: caddy 2.11.9, digest from Docker Hub library/caddy.
+        image: caddy:2.11.9@sha256:4851e54a46b206517c574821bb5cc67f170d2156041e9fbc4c9193b45e84a75b
         container_name: caddy
         restart: always
         network_mode: host
@@ -10,8 +10,8 @@ services:
             - ./Caddyfile:/etc/caddy/Caddyfile
 
     3xui:
-        # pinned 2026-11-02: 3x-ui v3.11.0, digest from ghcr API.
-        image: ghcr.io/mhsanaei/3x-ui:v3.11.0@sha256:1628adbd9bed680d25d6f714bef4a20f132105f4612ea294952f6665dad32e5b
+        # pinned 2026-11-30: 3x-ui v3.12.0 (Xray-core v26.11.9), digest from ghcr API.
+        image: ghcr.io/mhsanaei/3x-ui:v3.12.0@sha256:5c7afa4188dcc2220b3f8a19993b0a8c8f9ff1804803259d3dad2595bc7c9ed5
         container_name: 3xui_app
         restart: unless-stopped
         network_mode: host
@@ -23,9 +23,7 @@ services:
         tty: true
 
     # Lampac media service (Lampa backend) — catch-all domain route via Caddy.
-    # Built from the external/lampac fork submodule (github.com/w3struk/lampac)
-    # at the pinned commit; the Telegram auth gate is config-driven via
-    # LampaWeb.telegramAuthGate in init.conf (no vendored deny.js needed).
+    # Built from the external/lampac fork submodule
     # Container runs as uid/gid 1000; host paths under ./lampac must be owned 1000:1000.
     lampac:
         build:
