@@ -785,7 +785,7 @@ echo ""
 
 echo -e "${Y}--- Client Configuration ---${N}"
 
-read -p "Enable advanced XHTTP padding obfuscation (requires Xray-core v26.6.1 clients)? [y/N]: " XHTTP_OBFS_CHOICE
+read -p "Enable advanced XHTTP padding obfuscation (padding needs Xray-core v26.6.1+; the full profile needs v26.6.22+)? [y/N]: " XHTTP_OBFS_CHOICE
 case "${XHTTP_OBFS_CHOICE:-n}" in
     y|Y|yes|YES|Yes) XHTTP_ADVANCED_OBFS=true ;;
     *) XHTTP_ADVANCED_OBFS=false ;;
@@ -983,7 +983,13 @@ echo -e "${G}[7/9]${N} Starting services..."
 # Ensure the lampac fork submodule is present so `docker compose build` can
 # use ./external/lampac as the build context.
 git -C "$SERVER_DIR" submodule update --init external/lampac 2>/dev/null || git -C "$SERVER_DIR" submodule update --init --recursive 2>/dev/null || true
-cd "$SERVER_DIR" && docker compose down && docker compose up -d --build
+cd "$SERVER_DIR"
+# Build before stopping the running stack, so a broken derived 3x-ui image
+# (for example an upstream URL change that the sponsor patch refuses) cannot
+# take a working installation down.
+docker compose build 3xui lampac
+docker compose down
+docker compose up -d
 echo -e "  ${G}Services started${N}"
 
 echo -e "${G}[8/9]${N} Configuring 3x-ui inbound, Host, and client via API..."

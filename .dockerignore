@@ -1,0 +1,18 @@
+# The derived 3x-ui image only needs scripts/patch-3xui-sponsors.py. Keep the
+# build context small and away from runtime state, secrets and the submodule.
+.git
+.github
+.slim
+3x-ui
+caddy
+lampac
+external
+docs
+tests
+README.md
+Caddyfile
+Caddyfile.template
+docker-compose.yml
+setup.sh
+__pycache__
+*.pyc

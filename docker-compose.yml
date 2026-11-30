@@ -10,8 +10,16 @@ services:
             - ./Caddyfile:/etc/caddy/Caddyfile
 
     3xui:
-        # pinned 2026-11-30: 3x-ui v3.12.0 (Xray-core v26.11.9), digest from ghcr API.
-        image: ghcr.io/mhsanaei/3x-ui:v3.12.0@sha256:5c7afa4188dcc2220b3f8a19993b0a8c8f9ff1804803259d3dad2595bc7c9ed5
+        # Built locally from the pinned upstream image; the build redirects the
+        # panel's sponsor URLs to .invalid (see Dockerfile.3xui). Rebuild on every
+        # 3x-ui bump: docker compose build 3xui && docker compose up -d 3xui.
+        build:
+            context: .
+            dockerfile: Dockerfile.3xui
+            args:
+                XUI_IMAGE: ghcr.io/mhsanaei/3x-ui:v3.12.0@sha256:5c7afa4188dcc2220b3f8a19993b0a8c8f9ff1804803259d3dad2595bc7c9ed5
+        image: serv-3xui:3.12.0
+        pull_policy: build
         container_name: 3xui_app
         restart: unless-stopped
         network_mode: host

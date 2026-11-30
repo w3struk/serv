@@ -1,0 +1,33 @@
+# Derived 3x-ui image: the upstream panel with its built-in sponsor fetch
+# redirected to the reserved .invalid zone. The patch is a same-length byte
+# replacement, so the binary layout and every other URL stay untouched.
+#
+# Build args are supplied by docker-compose.yml; the default keeps a direct
+# `docker build` reproducible.
+ARG XUI_IMAGE=ghcr.io/mhsanaei/3x-ui:v3.12.0@sha256:5c7afa4188dcc2220b3f8a19993b0a8c8f9ff1804803259d3dad2595bc7c9ed5
+
+FROM ${XUI_IMAGE} AS upstream
+
+FROM python:3.13-alpine@sha256:9ef1a599f863231c3d91e941389bfdc4a2d6070557243d54df1a4e57015b960e AS patcher
+
+COPY --from=upstream /app/x-ui /app/x-ui
+COPY scripts/patch-3xui-sponsors.py /patch-3xui-sponsors.py
+
+# Fail the build when the upstream URL moved or the replacement would change
+# the binary size, and smoke-test the patched executable before it ships.
+RUN python3 /patch-3xui-sponsors.py /app/x-ui \
+    && test -x /app/x-ui \
+    && /app/x-ui -v
+
+FROM ${XUI_IMAGE}
+
+COPY --from=patcher /app/x-ui /app/x-ui
+
+# The copied binary comes from the verified patcher stage; this only proves the
+# final layer still runs (x-ui -v exits before touching the database).
+RUN test -x /app/x-ui && /app/x-ui -v
+
+LABEL org.opencontainers.image.title="serv 3x-ui (sponsor-blocked)" \
+      org.opencontainers.image.description="3x-ui with the built-in sponsor fetch redirected to .invalid" \
+      org.opencontainers.image.source="https://github.com/w3struk/serv" \
+      org.opencontainers.image.base.name="ghcr.io/mhsanaei/3x-ui"

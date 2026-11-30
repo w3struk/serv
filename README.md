@@ -1,6 +1,6 @@
-# 3x-ui + Caddy + VLESS Encryption + XTLS Vision + XHTTP
+# 3x-ui (VLESS Encryption + XTLS Vision + XHTTP) + Caddy
 
-Готовая схема для 3x-ui с XHTTP: Caddy принимает HTTPS на `:443`, завершает TLS и передаёт XHTTP-трафик в Xray через Unix Domain Socket `@uds_xhttp`. При установке создаётся один inbound, включается **VLESS Encryption**, а первый клиент получает `flow: "xtls-rprx-vision"`.
+Готовая схема для 3x-ui с XHTTP: Caddy принимает HTTPS на `:443`, завершает TLS и передаёт XHTTP-трафик в Xray через Unix Domain Socket `@uds_xhttp`. При установке создаётся один inbound, включается **VLESS Encryption**, а первый клиент получает `flow: "xtls-rprx-vision"`. Установщик также собирает и запускает Lampac (Lampa) с Telegram-авторизацией; Caddy отдаёт его на корне домена.
 
 ## Быстрый старт
 
@@ -18,17 +18,17 @@ bash <(curl -sL https://raw.githubusercontent.com/w3struk/serv/main/setup.sh)
 bash <(wget -qO- https://raw.githubusercontent.com/w3struk/serv/main/setup.sh)
 ```
 
-Установщик интерактивный: он спросит домен, логин и пароль для панели. Репозиторий будет автоматически склонирован в `/opt/serv`, после чего будут запущены нужные сервисы.
+Установщик интерактивный: он спросит домен, логин и пароль панели, токен Telegram-бота для Lampac и нужно ли включать advanced XHTTP padding. Репозиторий будет автоматически склонирован в `/opt/serv`, после чего будут запущены нужные сервисы.
 
 > [!NOTE]
-> Скрипт нужно запускать от `root`, потому что он настраивает BBR и firewall.
+> Скрипт нужно запускать от `root`: он ставит системные пакеты, настраивает BBR и firewall, пишет в `/opt`.
 
 После установки перейдите в `/opt/serv` и используйте команды управления:
 
 ```bash
 cd /opt/serv
 
-./setup.sh status           # статус контейнеров, ссылки, пути и порты
+./setup.sh status           # статус контейнеров, ссылки, inbound-ы и настройки
 ./setup.sh add-client       # добавить нового клиента
 ./setup.sh help             # справка по командам скрипта
 ```
@@ -36,15 +36,15 @@ cd /opt/serv
 ## Требования
 
 - Зарегистрированный и делегированный домен, например `mydomain.com`, который указывает на ваш VPS.
-- VPS с root-доступом.
+- VPS с root-доступом и свободными портами `80` и `443`.
 - Docker и Docker Compose.
-- Серверная часть рассчитана на **3x-ui v3.12.0** (закреплённый образ) и **Xray-core v26.11.9** (с поддержкой `vlessenc`).
-- Клиент должен быть совместим с **Xray-core v26.6.22** и поддерживать:
+- Токен Telegram-бота от [@BotFather](https://t.me/BotFather) — установщик требует его для Lampac.
+- Серверная часть: **3x-ui v3.12.0** (собственный образ `serv-3xui` на базе upstream, закреплённого по digest) с **Xray-core v26.11.9** (поддержка `vlessenc`).
+- Клиент должен быть совместим с **Xray-core v26.6.22+**: это минимум для полного профиля, потому что поля XHTTP `sessionIDTable`/`sessionIDLength` появились только в v26.6.22. Advanced padding обфускация сама по себе требует лишь **v26.6.1+**. Клиент должен поддерживать:
   - **VLESS Encryption**;
   - **XHTTP**;
   - **XTLS Vision** (`flow: xtls-rprx-vision`);
   - поля XHTTP `sessionIDTable` и `sessionIDLength`.
-
 
 ## Установка
 
@@ -61,7 +61,7 @@ cd /opt/serv
 ssh-keygen -t ed25519
 ```
 
-При выполнении команда предложит изменить место хранения ключа и добавить пароль. Путь можно оставить стандартным, пароль лучше добавить для безопасности.
+Команда предложит изменить место хранения ключа и добавить пароль. Путь можно оставить стандартным, пароль лучше добавить для безопасности.
 
 #### Копирование публичного ключа на VPS
 
@@ -94,7 +94,6 @@ sudo nano /etc/ssh/sshd_config.d/00-disable-password.conf
 Добавьте:
 
 ```text
-Port 22
 PasswordAuthentication no
 ```
 
@@ -146,7 +145,9 @@ bash <(wget -qO- https://raw.githubusercontent.com/w3struk/serv/main/setup.sh)
 - включает VLESS Encryption через API 3x-ui;
 - создаёт первого клиента с `flow: "xtls-rprx-vision"`;
 - включает подписки VLESS, JSON и Clash/Mihomo;
-- закрывает доступ к панели через Caddy Basic Auth и случайный путь.
+- прячет панель за Caddy Basic Auth и случайным путём;
+- собирает и запускает Lampac с Telegram-авторизацией;
+- настраивает BBR и firewall.
 
 ## Управление
 
@@ -155,7 +156,7 @@ bash <(wget -qO- https://raw.githubusercontent.com/w3struk/serv/main/setup.sh)
 ```bash
 ./setup.sh                  # первоначальная установка, интерактивный режим
 ./setup.sh add-client       # добавление нового клиента к существующей установке
-./setup.sh status           # просмотр статуса контейнеров, ссылок, путей и портов
+./setup.sh status           # статус контейнеров, ссылки, inbound-ы и настройки
 ./setup.sh help             # справка по командам скрипта
 ```
 
@@ -171,7 +172,8 @@ bash <(wget -qO- https://raw.githubusercontent.com/w3struk/serv/main/setup.sh)
 docker compose down && docker compose up -d && docker compose logs -f
 
 # Обновление 3x-ui до версии, закреплённой в docker-compose.yml
-git pull && docker compose pull 3xui && docker compose up -d 3xui
+# (локальный serv-3xui собирается из upstream; pull его не обновляет)
+git pull && docker compose build 3xui && docker compose up -d 3xui
 
 docker ps               # список контейнеров
 docker system prune -a  # очистка всех неиспользуемых данных Docker
@@ -182,21 +184,36 @@ watch -n 1 'ss -Htn state established | wc -l' # количество актив
 
 </details>
 
+## Lampac (Lampa)
+
+Установщик собирает форк [Lampac](https://github.com/w3struk/lampac) из `external/lampac` и запускает контейнер `lampac` на `127.0.0.1:9118`. Caddy отдаёт его на корне домена: всё, что не совпало с маршрутами панели, подписок и XHTTP, уходит в Lampac. `/adminpanel*` закрыт тем же Basic Auth, что и панель 3x-ui.
+
+Доступ к Lampa — через Telegram-бота. Установщик спрашивает токен от [@BotFather](https://t.me/BotFather), username бота (по умолчанию `relampac_bot`) и, опционально, numeric Telegram ID владельца. Без валидного токена установка не продолжится. Конфиг лежит в `lampac/config/init.conf` с правами `600`; каталог `lampac` принадлежит UID/GID `1000`.
+
 ## Технические детали / Advanced
 
 ### Основные свойства конфигурации
 
-- **Единый inbound:** создаётся только `VLESS-XHTTP-Backend` (`network: "xhttp"`, `security: "none"`, UDS/h2c). Публичный TLS завершает Caddy.
+- **Единый inbound:** создаётся только `VLESS-XHTTP-Backend` (`network: "xhttp"`, `security: "none"`, UDS/h2c).
 - **VLESS Encryption по умолчанию:** `setup.sh` после логина вызывает нативный API 3x-ui `GET /panel/api/server/getNewVlessEnc` и сохраняет пару в inbound settings: `settings.decryption` для сервера и `settings.encryption` для подписок и клиентов.
-- **XTLS Vision для клиентов:** начальный клиент получает `flow: "xtls-rprx-vision"`. (оптимизирует слой VLESS Encryption).
-- **Безопасность панели:** Caddy закрывает панель Basic Auth и случайным путём.
+- **XTLS Vision для клиентов:** клиент получает `flow: "xtls-rprx-vision"`; flow оптимизирует работу с VLESS Encryption.
+- **Безопасность панели:** панель спрятана за Basic Auth и случайным путём, `webListen` привязан к `127.0.0.1`.
+- **Host group:** запись `public` с адресом домена, портом `443`, TLS, ALPN `h2`/`http/1.1` и fingerprint `chrome` — из неё подписки берут публичный host.
 - **Подписки:** глобально включаются endpoints и форматы VLESS, JSON и Clash/Mihomo. У каждого клиента свой UUID и URL подписки по `subId`.
 
 В VLESS URI параметры `path`, `host` и `mode` передаются отдельно, `xPaddingBytes` дополнительно доступен как `x_padding_bytes`, а полный набор клиентских XHTTP-полей находится в URL-кодированном JSON-параметре `extra`.
 
+### Sponsor-блокировка
+
+Панель 3x-ui сама запрашивает `sponsors.json` и логотипы спонсоров с GitHub raw; выключателя в настройках нет. Наш `3xui`-образ собирается локально из закреплённого upstream-образа (`Dockerfile.3xui`), а `scripts/patch-3xui-sponsors.py` на этапе сборки заменяет оба URL на такую же по длине заглушку в зарезервированной зоне `.invalid` (RFC 2606). Запрос падает на DNS, панель штатно показывает «рекламы нет»; остальные запросы — обновление панели, проверка Xray, geo-базы — не затрагиваются.
+
+Сборка fail-closed: если upstream сменит URL, `docker compose build 3xui` завершится ошибкой, а не соберёт непропатченную панель. Поэтому обновление 3x-ui — это `git pull && docker compose build 3xui && docker compose up -d 3xui`, а не `docker compose pull` (локальный образ не тянется из реестра).
+
+`Update` внутри панели в Docker не является поддерживаемым путём: он заменит `/app/x-ui` в контейнере и снимет патч до пересоздания контейнера.
+
 ## Архитектура
 
-`$XHTTP_PATH` — путь XHTTP, который генерирует установщик. В текущем `setup.sh` это значение вида `api/vN`, поэтому публичный маршрут выглядит как `/api/vN/*`.
+`$XHTTP_PATH` — путь XHTTP; `setup.sh` генерирует его как `api/vN`, поэтому публичный маршрут выглядит как `/api/vN/*`.
 
 ```text
 Клиент
@@ -212,6 +229,8 @@ watch -n 1 'ss -Htn state established | wc -l' # количество актив
 │   /sub-xxxx/*   → 3x-ui sub service :2096    │
 │   /json-xxxx/*  → 3x-ui sub service :2096    │
 │   /clash-xxxx/* → 3x-ui sub service :2096    │
+│   /adminpanel*  → Lampac admin     :9118     │
+│   /* (остальное) → Lampac          :9118     │
 │   /$XHTTP_PATH/* → Xray XHTTP over UDS       │
 └─────────────────────┬────────────────────────┘
                       │ PROXY v2 (real client IP)
@@ -229,20 +248,24 @@ watch -n 1 'ss -Htn state established | wc -l' # количество актив
 └──────────────────────────────────────────────┘
 ```
 
+PROXY v2 и XHTTP-маршрут относятся только к Xray. Панель, подписки и Lampac Caddy проксирует в свои upstream без PROXY protocol.
+
 Вне `xhttpSettings` установщик задаёт:
 
 - `network: "xhttp"`;
-- UDS `@uds_xhttp`;
+- UDS `@uds_xhttp`, `port: 0`;
 - `security: "none"`;
 - `sockopt.acceptProxyProtocol: true`;
 - `sockopt.trustedXForwardedFor: ["127.0.0.1/32"]`;
+- `sniffing` для `http`/`tls` с `routeOnly`;
+- Host group `public` (домен, `443`, TLS, ALPN, fingerprint `chrome`);
 - в Caddy — h2c + PROXY v2.
 
 ## Справочник XHTTP
 
 3x-ui хранит все параметры XHTTP в inbound, чтобы передавать их клиентам через подписки. `StripInboundXhttpClientFields` вырезает клиентские поля перед отправкой в xray-core runtime: сервер их не видит, но подписки их получают.
 
-Легенда: `нет` в колонке `setup.sh` означает «не задаёт установщик», а не «не поддерживается».
+Легенда: `нет` в колонке `setup.sh` означает «не задаёт установщик», а не «не поддерживается». `опц.` — включается только при advanced XHTTP padding obfuscation.
 
 <details>
 <summary>Параметры XHTTP: сервер и клиент</summary>
@@ -275,7 +298,7 @@ watch -n 1 'ss -Htn state established | wc -l' # количество актив
 | `uplinkDataKey` | Клиент | packet-up | Uplink Data Key | нет | Имя ключа данных, если placement ≠ body |
 | `uplinkChunkSize` | Клиент | packet-up | Uplink Chunk Size | нет | Размер чанка при размещении в header/cookie |
 | `noGRPCHeader` | Клиент | stream-up, stream-one | No gRPC Header | нет | Подавляет маскировку под gRPC |
-| `xmux` | Клиент | packet-up, stream-up | XMUX (toggle) | да: `maxConcurrency=0`; `maxConnections="6"`; `cMaxReuseTimes=0`; `hMaxRequestTimes="600-900"`; `hMaxReusableSecs="1800-3000"`; `hKeepAlivePeriod=0` | Мультиплексирование H2/H3. Профиль Xray-core v26.6.27 default anti-RKN: `maxConcurrency: 0` — не включает лимит одновременных запросов на соединение; `maxConnections: "6"` — лимит соединений XMUX; `cMaxReuseTimes: 0` — не задаёт клиентский лимит переиспользований соединения; `hMaxRequestTimes: "600-900"` — диапазон максимального числа HTTP-запросов на соединение; `hMaxReusableSecs: "1800-3000"` — диапазон максимального времени жизни соединения в секундах; `hKeepAlivePeriod: 0` — явное нулевое значение периода keepalive. С v26.7.28 upstream default `maxConnections` изменён на `3`. |
+| `xmux` | Клиент | packet-up, stream-up | XMUX (toggle) | да: `maxConcurrency=""`; `maxConnections="3"`; `cMaxReuseTimes=0`; `hMaxRequestTimes="600-900"`; `hMaxReusableSecs="1800-3000"`; `hKeepAlivePeriod=0` | Мультиплексирование H2/H3. `maxConcurrency: ""` — без лимита одновременных запросов на соединение; `maxConnections: "3"` — лимит соединений; `cMaxReuseTimes: 0` — без клиентского лимита переиспользований; `hMaxRequestTimes` и `hMaxReusableSecs` — диапазоны числа запросов и времени жизни соединения; `hKeepAlivePeriod: 0` — keepalive выключен. |
 | `downloadSettings` | Клиент | stream-up | — (не в UI) | нет | Разделение upstream/downstream |
 | `headers` | Клиент | Все | Headers | частично: `User-Agent=chrome`; остальное — нет | Произвольные заголовки запроса |
 
@@ -288,6 +311,7 @@ watch -n 1 'ss -Htn state established | wc -l' # количество актив
 - [Akiyamov](https://github.com/Akiyamov/xray-vps-setup)
 - [MHSanaei](https://github.com/MHSanaei/3x-ui)
 - [API 3x-ui](https://documenter.getpostman.com/view/5146551/2sBXwnsBko)
+- [Lampac](https://github.com/w3struk/lampac)
 - [lxhao61](https://github.com/lxhao61/integrated-examples)
 - [Xray-core](https://github.com/XTLS/Xray-core)
 - [NotDev](https://github.com/EikeiDev/vless-xtls-converter)

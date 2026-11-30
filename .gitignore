@@ -15,3 +15,7 @@ caddy/data/*
 
 # Deepwork local progress state (not part of the deployable repo).
 .slim/deepwork/
+
+# Python bytecode from tests/sponsor_patch.
+__pycache__/
+*.pyc
