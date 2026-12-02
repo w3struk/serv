@@ -1,0 +1,51 @@
+# Derived Lampac NextGen image: the official pinned image with the QRAuth
+# and AdminPanel modules enabled. Both ship disabled by default; this is the
+# only difference from upstream. Keep the base pinned by digest.
+ARG LAMPAC_IMAGE=ghcr.io/lampac-nextgen/lampac@sha256:302f48b23f2e558d86807d717a027771259ba765b11a9b235d145fbff62ab484
+
+FROM ${LAMPAC_IMAGE}
+
+USER root
+
+# The upstream publish path is module/<Name>/manifest.json; QRAuth is nested
+# under Community. Do not depend on that nesting or on findutils being
+# installed in forky-slim: check canonical paths first, use find only as an
+# optional fallback, and fail closed if a manifest is missing or cannot be
+# enabled.
+RUN set -eu; \
+    enable_manifest() { \
+        name="$1"; shift; \
+        manifest=""; \
+        for candidate in "$@"; do \
+            if [ -f "$candidate" ]; then manifest="$candidate"; break; fi; \
+        done; \
+        if [ -z "$manifest" ] && command -v find >/dev/null 2>&1; then \
+            manifest="$(find /lampac/module -type f -path "*/$name/manifest.json" -print -quit 2>/dev/null || true)"; \
+        fi; \
+        if [ -z "$manifest" ] || [ ! -f "$manifest" ]; then \
+            echo "ERROR: $name manifest not found under /lampac/module" >&2; \
+            exit 1; \
+        fi; \
+        sed -i -E 's/"enable"[[:space:]]*:[[:space:]]*false/"enable": true/' "$manifest"; \
+        if ! grep -Eq '"enable"[[:space:]]*:[[:space:]]*true' "$manifest"; then \
+            echo "ERROR: failed to enable $name in $manifest" >&2; \
+            exit 1; \
+        fi; \
+        chown lampac:lampac "$manifest"; \
+        echo "$name enabled: $manifest"; \
+    }; \
+    enable_manifest QRAuth \
+        /lampac/module/Community/QRAuth/manifest.json \
+        /lampac/module/QRAuth/manifest.json; \
+    enable_manifest AdminPanel \
+        /lampac/module/AdminPanel/manifest.json \
+        /lampac/module/Community/AdminPanel/manifest.json
+
+USER lampac
+
+LABEL org.opencontainers.image.title="serv Lampac (QRAuth + AdminPanel)" \
+      org.opencontainers.image.description="Lampac NextGen with the QRAuth and AdminPanel modules enabled" \
+      org.opencontainers.image.source="https://github.com/w3struk/serv" \
+      org.opencontainers.image.base.name="ghcr.io/lampac-nextgen/lampac" \
+      org.opencontainers.image.base.digest="sha256:302f48b23f2e558d86807d717a027771259ba765b11a9b235d145fbff62ab484" \
+      org.opencontainers.image.version="1.91.1"

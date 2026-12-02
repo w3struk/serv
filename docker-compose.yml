@@ -31,13 +31,16 @@ services:
         tty: true
 
     # Lampac media service (Lampa backend) — catch-all domain route via Caddy.
-    # Built from the external/lampac fork submodule
+    # Built from the pinned official image; Dockerfile.lampac only enables QRAuth.
     # Container runs as uid/gid 1000; host paths under ./lampac must be owned 1000:1000.
     lampac:
         build:
-            context: ./external/lampac
-            dockerfile: Dockerfile
-        image: lampac-fork:7307e6c
+            context: .
+            dockerfile: Dockerfile.lampac
+            args:
+                LAMPAC_IMAGE: ghcr.io/lampac-nextgen/lampac@sha256:302f48b23f2e558d86807d717a027771259ba765b11a9b235d145fbff62ab484
+        image: serv-lampac:1.91.1
+        pull_policy: build
         container_name: lampac
         restart: unless-stopped
         network_mode: host

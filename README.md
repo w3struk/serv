@@ -1,6 +1,6 @@
 # 3x-ui (VLESS Encryption + XTLS Vision + XHTTP) + Caddy
 
-Готовая схема для 3x-ui с XHTTP: Caddy принимает HTTPS на `:443`, завершает TLS и передаёт XHTTP-трафик в Xray через Unix Domain Socket `@uds_xhttp`. При установке создаётся один inbound, включается **VLESS Encryption**, а первый клиент получает `flow: "xtls-rprx-vision"`. Установщик также собирает и запускает Lampac (Lampa) с Telegram-авторизацией; Caddy отдаёт его на корне домена.
+Готовая схема для 3x-ui с XHTTP: Caddy принимает HTTPS на `:443`, завершает TLS и передаёт XHTTP-трафик в Xray через Unix Domain Socket `@uds_xhttp`. При установке создаётся один inbound, включается **VLESS Encryption**, а первый клиент получает `flow: "xtls-rprx-vision"`. Установщик также собирает и запускает Lampac (Lampa) с QR-авторизацией через Telegram (QRAuth); Caddy отдаёт его на корне домена.
 
 ## Быстрый старт
 
@@ -18,7 +18,7 @@ bash <(curl -sL https://raw.githubusercontent.com/w3struk/serv/main/setup.sh)
 bash <(wget -qO- https://raw.githubusercontent.com/w3struk/serv/main/setup.sh)
 ```
 
-Установщик интерактивный: он спросит домен, логин и пароль панели, токен Telegram-бота для Lampac и нужно ли включать advanced XHTTP padding. Репозиторий будет автоматически склонирован в `/opt/serv`, после чего будут запущены нужные сервисы.
+Установщик интерактивный: он спросит домен, логин и пароль панели, токен и username Telegram-бота для QRAuth, Telegram ID администратора (минимум один) и нужно ли включать advanced XHTTP padding. Репозиторий будет автоматически склонирован в `/opt/serv`, после чего будут запущены нужные сервисы.
 
 > [!NOTE]
 > Скрипт нужно запускать от `root`: он ставит системные пакеты, настраивает BBR и firewall, пишет в `/opt`.
@@ -38,7 +38,8 @@ cd /opt/serv
 - Зарегистрированный и делегированный домен, например `mydomain.com`, который указывает на ваш VPS.
 - VPS с root-доступом и свободными портами `80` и `443`.
 - Docker и Docker Compose.
-- Токен Telegram-бота от [@BotFather](https://t.me/BotFather) — установщик требует его для Lampac.
+- Токен и username Telegram-бота от [@BotFather](https://t.me/BotFather) — установщик требует их для QRAuth.
+- Telegram ID администратора (минимум один). Это `admin_ids` бота QRAuth, а не accsdb-администратор; без него никто не сможет выдавать доступ.
 - Серверная часть: **3x-ui v3.12.0** (собственный образ `serv-3xui` на базе upstream, закреплённого по digest) с **Xray-core v26.11.9** (поддержка `vlessenc`).
 - Клиент должен быть совместим с **Xray-core v26.6.22+**: это минимум для полного профиля, потому что поля XHTTP `sessionIDTable`/`sessionIDLength` появились только в v26.6.22. Advanced padding обфускация сама по себе требует лишь **v26.6.1+**. Клиент должен поддерживать:
   - **VLESS Encryption**;
@@ -146,7 +147,7 @@ bash <(wget -qO- https://raw.githubusercontent.com/w3struk/serv/main/setup.sh)
 - создаёт первого клиента с `flow: "xtls-rprx-vision"`;
 - включает подписки VLESS, JSON и Clash/Mihomo;
 - прячет панель за Caddy Basic Auth и случайным путём;
-- собирает и запускает Lampac с Telegram-авторизацией;
+- собирает и запускает Lampac с QR-авторизацией через Telegram (QRAuth);
 - настраивает BBR и firewall.
 
 ## Управление
@@ -173,7 +174,10 @@ docker compose down && docker compose up -d && docker compose logs -f
 
 # Обновление 3x-ui до версии, закреплённой в docker-compose.yml
 # (локальный serv-3xui собирается из upstream; pull его не обновляет)
-git pull && docker compose build 3xui && docker compose up -d 3xui
+git pull && docker compose build --pull 3xui && docker compose up -d 3xui
+
+# Обновление Lampac (локальный serv-lampac из pinned upstream + QRAuth)
+git pull && docker compose build --pull lampac && docker compose up -d lampac
 
 docker ps               # список контейнеров
 docker system prune -a  # очистка всех неиспользуемых данных Docker
@@ -186,9 +190,29 @@ watch -n 1 'ss -Htn state established | wc -l' # количество актив
 
 ## Lampac (Lampa)
 
-Установщик собирает форк [Lampac](https://github.com/w3struk/lampac) из `external/lampac` и запускает контейнер `lampac` на `127.0.0.1:9118`. Caddy отдаёт его на корне домена: всё, что не совпало с маршрутами панели, подписок и XHTTP, уходит в Lampac. `/adminpanel*` закрыт тем же Basic Auth, что и панель 3x-ui.
+Установщик собирает локальный образ `serv-lampac` из официального [Lampac NextGen](https://github.com/lampac-nextgen/lampac) `1.91.1`, закреплённого по digest. `Dockerfile.lampac` — тонкий derived-образ: он только включает модуль [QRAuth](https://docs.lampac.dev/modules/qr-auth), который в upstream по умолчанию выключен. Сабмодуля и форка больше нет.
 
-Доступ к Lampa — через Telegram-бота. Установщик спрашивает токен от [@BotFather](https://t.me/BotFather), username бота (по умолчанию `relampac_bot`) и, опционально, numeric Telegram ID владельца. Без валидного токена установка не продолжится. Конфиг лежит в `lampac/config/init.conf` с правами `600`; каталог `lampac` принадлежит UID/GID `1000`.
+Контейнер `lampac` слушает `127.0.0.1:9118`. Caddy отдаёт его на корне домена: всё, что не совпало с маршрутами панели, подписок и XHTTP, уходит в Lampac. `/adminpanel*` закрыт тем же Basic Auth, что и панель 3x-ui.
+
+Вход в Lampa — через QR-код и Telegram-бота QRAuth: пользователь сканирует QR, подтверждает вход в боте, ТВ входит сам. Новые пользователи нажимают «Запросить доступ», админ из `admin_ids` выдаёт доступ или банит через `/users`.
+
+Установщик спрашивает токен и username бота от [@BotFather](https://t.me/BotFather), а также Telegram ID администратора — минимум один, массивом `admin_ids`. Без admin ID бот ответит «Администратор не настроен» и выдать доступ будет некому. Для QRAuth нужен отдельный бот: не используйте один токен с `SeriesNotify`.
+
+Конфиг лежит в `lampac/config/init.conf` с правами `600`; `users.json` и `passwd` — тоже `600`, каталог `lampac` принадлежит UID/GID `1000`. `accsdb.shared_passwd` — отдельный recovery-пароль, не root-пароль:
+
+```bash
+jq -r '.accsdb.shared_passwd' lampac/config/init.conf
+```
+
+При миграции со старого TelegramAuth-конфига установщик делает backup в `/root/serv-lampac-backup-*`, сбрасывает `users.json` и переключает вход на QRAuth. Обновление Lampac — только пересборкой локального образа; `docker compose pull` его не обновляет:
+
+```bash
+git pull && docker compose build --pull lampac && docker compose up -d lampac
+```
+
+В `Dockerfile.lampac` также включён upstream `AdminPanel`. Веб-панель доступна на `/adminpanel` и защищена двумя паролями: Caddy Basic Auth и root-паролем Lampac из `lampac/config/passwd` (не `accsdb.shared_passwd`). Управление пользователями QRAuth при этом остаётся в Telegram-боте.
+
+В `init.conf` включён `openstat.enable: true`: веб-статистика `/stats`, `/stats/request`, `/stats/threadpool` и остальные `/stats/*` доступна после входа в AdminPanel (root-cookie `accspasswd`) или с заголовком `lcrqpasswd`. Без root-доступа upstream отдаёт `404`.
 
 ## Технические детали / Advanced
 
@@ -207,9 +231,7 @@ watch -n 1 'ss -Htn state established | wc -l' # количество актив
 
 Панель 3x-ui сама запрашивает `sponsors.json` и логотипы спонсоров с GitHub raw; выключателя в настройках нет. Наш `3xui`-образ собирается локально из закреплённого upstream-образа (`Dockerfile.3xui`), а `scripts/patch-3xui-sponsors.py` на этапе сборки заменяет оба URL на такую же по длине заглушку в зарезервированной зоне `.invalid` (RFC 2606). Запрос падает на DNS, панель штатно показывает «рекламы нет»; остальные запросы — обновление панели, проверка Xray, geo-базы — не затрагиваются.
 
-Сборка fail-closed: если upstream сменит URL, `docker compose build 3xui` завершится ошибкой, а не соберёт непропатченную панель. Поэтому обновление 3x-ui — это `git pull && docker compose build 3xui && docker compose up -d 3xui`, а не `docker compose pull` (локальный образ не тянется из реестра).
-
-`Update` внутри панели в Docker не является поддерживаемым путём: он заменит `/app/x-ui` в контейнере и снимет патч до пересоздания контейнера.
+Сборка fail-closed: если upstream сменит URL, `docker compose build --pull 3xui` завершится ошибкой, а не соберёт непропатченную панель. Поэтому обновление 3x-ui — это `git pull && docker compose build --pull 3xui && docker compose up -d 3xui`, а не `docker compose pull` (локальный образ не тянется из реестра).
 
 ## Архитектура
 
@@ -230,6 +252,7 @@ watch -n 1 'ss -Htn state established | wc -l' # количество актив
 │   /json-xxxx/*  → 3x-ui sub service :2096    │
 │   /clash-xxxx/* → 3x-ui sub service :2096    │
 │   /adminpanel*  → Lampac admin     :9118     │
+│   /tgbot/qr/*   → Lampac QRAuth     :9118     │
 │   /* (остальное) → Lampac          :9118     │
 │   /$XHTTP_PATH/* → Xray XHTTP over UDS       │
 └─────────────────────┬────────────────────────┘
@@ -311,7 +334,7 @@ PROXY v2 и XHTTP-маршрут относятся только к Xray. Пан
 - [Akiyamov](https://github.com/Akiyamov/xray-vps-setup)
 - [MHSanaei](https://github.com/MHSanaei/3x-ui)
 - [API 3x-ui](https://documenter.getpostman.com/view/5146551/2sBXwnsBko)
-- [Lampac](https://github.com/w3struk/lampac)
+- [Lampac NextGen](https://github.com/lampac-nextgen/lampac)
 - [lxhao61](https://github.com/lxhao61/integrated-examples)
 - [Xray-core](https://github.com/XTLS/Xray-core)
 - [NotDev](https://github.com/EikeiDev/vless-xtls-converter)

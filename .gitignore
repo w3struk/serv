@@ -5,13 +5,17 @@ caddy/data/*
 !caddy/data/www/index.html
 
 # Lampac runtime data (config with secrets, database, cache, mods) — server-side only.
-# Anchored to repo root so it does NOT match the external/lampac submodule.
-# The Telegram gate is config-driven (LampaWeb.telegramAuthGate in init.conf);
-# only runtime dirs are ignored.
+# Anchored to repo root so it cannot match a submodule or a source tree.
+# QRAuth is configured in init.conf; only runtime dirs are ignored.
 /lampac/config/
 /lampac/database/
 /lampac/cache/
 /lampac/mods/
+
+# Rendered Caddyfile (contains the bcrypt hash and public paths) and the
+# transient copy of the previous one during an upgrade.
+/Caddyfile
+/Caddyfile.pre-migration
 
 # Deepwork local progress state (not part of the deployable repo).
 .slim/deepwork/

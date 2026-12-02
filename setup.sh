@@ -1,5 +1,5 @@
 #!/bin/bash
-set -e
+set -eE
 
 REPO_URL="https://github.com/w3struk/serv.git"
 INSTALL_DIR="${SERV_INSTALL_DIR:-/opt/serv}"
@@ -48,6 +48,11 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd -P)"
 SERVER_DIR="$SCRIPT_DIR"
 XUI_DB_DIR="$SERVER_DIR/3x-ui/db"
 XUI_DB_PATH="$XUI_DB_DIR/x-ui.db"
+LAMPAC_CONF_DIR="$SERVER_DIR/lampac/config"
+LAMPAC_BACKUP_DIR=""
+LAMPAC_ROLLBACK_ARMED=false
+LAMPAC_WAS_RUNNING=false
+LAMPAC_STATE="FRESH"
 
 # Colors
 R="\033[0;31m"
@@ -199,6 +204,100 @@ jq_success() {
 
 jq_all_success() {
     jq -s -e 'length > 0 and all(.[]; .success == true)' >/dev/null 2>&1
+}
+
+# A bind-mount source that does not exist is created by Docker as a directory.
+# That silently breaks init.conf/users.json/passwd, so reject it up front.
+ensure_regular_file() {
+    local path="$1" name="${2:-$1}"
+    if [ -d "$path" ]; then
+        echo -e "${R}[ERROR]${N} $name is a directory: $path" >&2
+        echo "Docker creates a directory when a bind-mount source is missing. Remove it and rerun." >&2
+        return 1
+    fi
+    return 0
+}
+
+lampac_read() {
+    local filter="$1"
+    [ -f "$LAMPAC_CONF_DIR/init.conf" ] || return 0
+    jq -r "$filter // empty" "$LAMPAC_CONF_DIR/init.conf" 2>/dev/null || true
+}
+
+lampac_matches() {
+    local filter="$1"
+    [ -f "$LAMPAC_CONF_DIR/init.conf" ] || return 1
+    jq -e "$filter" "$LAMPAC_CONF_DIR/init.conf" >/dev/null 2>&1
+}
+
+lampac_detect_state() {
+    if [ ! -f "$LAMPAC_CONF_DIR/init.conf" ]; then
+        echo "FRESH"
+        return 0
+    fi
+    if ! jq -e . "$LAMPAC_CONF_DIR/init.conf" >/dev/null 2>&1; then
+        echo "UNCONFIGURED"
+        return 0
+    fi
+    if lampac_matches '(.TelegramAuth != null) or (.TelegramAuthBot != null) or ((.LampaWeb.telegramAuthGate.enabled // false) == true)'; then
+        echo "LEGACY"
+        return 0
+    fi
+    if lampac_matches '(.QRAuthBot.enable // false) == true and ((.QRAuthBot.admin_ids // []) | type == "array") and (((.QRAuthBot.admin_ids // []) | length) > 0)'; then
+        echo "QRAUTH"
+        return 0
+    fi
+    echo "UNCONFIGURED"
+}
+
+# Restore the pre-migration state if anything fails after lampac is stopped.
+lampac_rollback() {
+    local rc=$?
+    set +e
+    trap - ERR
+    cd "$SERVER_DIR" 2>/dev/null || true
+
+    if [ "$LAMPAC_ROLLBACK_ARMED" != "true" ]; then
+        exit "$rc"
+    fi
+
+    echo -e "${R}[ERROR]${N} Lampac update failed; restoring the previous state..."
+
+    if [ -n "$LAMPAC_BACKUP_DIR" ] && [ -d "$LAMPAC_BACKUP_DIR" ]; then
+        for f in init.conf passwd users.json; do
+            [ -f "$LAMPAC_BACKUP_DIR/$f" ] && cp -a "$LAMPAC_BACKUP_DIR/$f" "$LAMPAC_CONF_DIR/$f"
+        done
+        if [ -f "$LAMPAC_BACKUP_DIR/Caddyfile" ]; then
+            cp -a "$LAMPAC_BACKUP_DIR/Caddyfile" "$SERVER_DIR/Caddyfile"
+            docker compose up -d --force-recreate caddy >/dev/null 2>&1 || true
+        fi
+        if [ -d "$LAMPAC_BACKUP_DIR/database" ]; then
+            rm -rf "$SERVER_DIR/lampac/database"
+            cp -a "$LAMPAC_BACKUP_DIR/database" "$SERVER_DIR/lampac/database"
+        fi
+        rm -f "$LAMPAC_CONF_DIR"/*.tmp
+        if [ -f "$LAMPAC_BACKUP_DIR/current.conf" ] && docker ps --format '{{.Names}}' | grep -qx lampac; then
+            docker cp "$LAMPAC_BACKUP_DIR/current.conf" lampac:/lampac/current.conf >/dev/null 2>&1 || true
+        fi
+    fi
+
+    if [ "$LAMPAC_WAS_RUNNING" = "true" ] && docker image inspect lampac-fork:7307e6c >/dev/null 2>&1; then
+        docker rm -f lampac >/dev/null 2>&1 || true
+        docker run -d --name lampac --restart unless-stopped --network host \
+            --shm-size 1024m --security-opt no-new-privileges:true \
+            -v "$SERVER_DIR/lampac/config/init.conf:/lampac/init.conf" \
+            -v "$SERVER_DIR/lampac/config/passwd:/lampac/passwd" \
+            -v "$SERVER_DIR/lampac/config/users.json:/lampac/users.json" \
+            -v "$SERVER_DIR/lampac/database:/lampac/database" \
+            -v "$SERVER_DIR/lampac/cache:/lampac/cache" \
+            -v "$SERVER_DIR/lampac/mods:/lampac/mods" \
+            lampac-fork:7307e6c >/dev/null 2>&1 || true
+    elif [ "$LAMPAC_WAS_RUNNING" = "true" ]; then
+        echo -e "${Y}Warning:${N} old image lampac-fork:7307e6c is missing; lampac is left stopped." >&2
+    fi
+
+    chown -R 1000:1000 "$SERVER_DIR/lampac" 2>/dev/null || true
+    exit "$rc"
 }
 
 IPV6_FIREWALL_CONFIGURED=false
@@ -491,6 +590,7 @@ print_summary() {
     echo ""
     echo -e "${B}URLs:${N}"
     echo -e "  ${C}Panel:${N}  https://${C}$DOMAIN${N}/$ADMIN_PATH/"
+    echo -e "  ${C}Lampa:${N}  https://${C}$DOMAIN${N}/"
     echo ""
     if [ -n "${SUB_ID:+x}" ]; then
         echo -e "${B}XHTTP Subscription:${N}"
@@ -502,6 +602,11 @@ print_summary() {
     echo -e "${B}Credentials:${N}"
     echo -e "  ${Y}Web Auth:${N} admin / [your password]"
     echo -e "  ${Y}3x-ui:${N}    $XUI_USER / ${G}$XUI_PASS${N}"
+    if [ -n "$LAMPAC_BOT_USERNAME" ]; then
+        echo -e "  ${Y}QRAuth bot:${N} @$LAMPAC_BOT_USERNAME"
+        echo -e "  ${Y}QRAuth admins:${N} $LAMPAC_ADMIN_IDS_JSON"
+        echo -e "  ${Y}Accsdb password:${N} jq -r '.accsdb.shared_passwd' lampac/config/init.conf"
+    fi
     if [ -n "$CLIENT_ID" ]; then
         echo -e "  ${Y}XHTTP UUID:${N} ${C}$CLIENT_ID${N}"
     fi
@@ -617,7 +722,7 @@ add_client() {
 show_status() {
     print_banner
     echo -e "${B}Docker Containers:${N}"
-    local names="caddy 3xui_app"
+    local names="caddy 3xui_app lampac"
     for n in $names; do
         if docker ps --format "{{.Names}}" 2>/dev/null | grep -q "^$n$"; then
             echo -e "  ${G}✅${N} $n  $(docker ps --filter name=$n --format '{{.Status}}')"
@@ -766,20 +871,81 @@ echo ""
 XUI_PASS=${XUI_PASS:-admin}
 echo -e "${Y}-------------------------------${N}"
 echo ""
-echo -e "${Y}--- Lampac (Lampa media) Telegram gate ---${N}"
-read -s -p "Lampac Telegram bot token (from @BotFather): " LAMPAC_BOT_TOKEN; echo
-read -p "Lampac Telegram bot username (e.g. relampac_bot) [relampac_bot]: " LAMPAC_BOT_USERNAME
-LAMPAC_BOT_USERNAME=${LAMPAC_BOT_USERNAME:-relampac_bot}
-read -p "Owner Telegram ID (numeric, optional): " LAMPAC_OWNER_ID
-if [ -n "$LAMPAC_OWNER_ID" ]; then
-    [[ "$LAMPAC_OWNER_ID" =~ ^[0-9]+$ ]] || { echo -e "${R}[ERROR]${N} Owner Telegram ID must be numeric"; exit 1; }
-    OWNER_JSON="[$LAMPAC_OWNER_ID]"
-else
-    OWNER_JSON="[]"
+# Lampac state and consent happen before any filesystem/firewall/Caddy mutation.
+LAMPAC_STATE=$(lampac_detect_state)
+ensure_regular_file "$LAMPAC_CONF_DIR/init.conf" "lampac/config/init.conf" || exit 1
+ensure_regular_file "$LAMPAC_CONF_DIR/passwd" "lampac/config/passwd" || exit 1
+ensure_regular_file "$LAMPAC_CONF_DIR/users.json" "lampac/config/users.json" || exit 1
+if [ -f "$LAMPAC_CONF_DIR/users.json" ] && ! jq -e 'type == "array"' "$LAMPAC_CONF_DIR/users.json" >/dev/null 2>&1; then
+    echo -e "${R}[ERROR]${N} lampac/config/users.json is not a JSON array; fix or remove it before rerunning"
+    exit 1
 fi
-[[ "$LAMPAC_BOT_TOKEN" =~ ^[0-9]+:[A-Za-z0-9_-]{30,}$ ]] || { echo -e "${R}[ERROR]${N} Invalid bot token (expected <id>:<secret>)"; exit 1; }
-[[ "$LAMPAC_BOT_USERNAME" =~ ^[A-Za-z0-9_]{4,64}$ ]] || { echo -e "${R}[ERROR]${N} Invalid bot username"; exit 1; }
-LAMPAC_SERVICE_NAME="Lampac"
+LAMPAC_BOT_TOKEN=""
+LAMPAC_BOT_USERNAME=""
+LAMPAC_ADMIN_IDS=""
+LAMPAC_ADMIN_IDS_JSON="[]"
+
+if [ "$LAMPAC_STATE" = "LEGACY" ]; then
+    echo -e "${Y}--- Lampac: legacy TelegramAuth configuration found ---${N}"
+    echo "Upstream Lampac 1.91.1 does not use the fork's TelegramAuth.bot block."
+    echo "The migration backs up config/users/database, switches to QRAuth and resets users.json."
+    read -p "Migrate Lampac to upstream + QRAuth now? [Y/n]: " LAMPAC_MIGRATE
+    case "${LAMPAC_MIGRATE:-y}" in
+        n|N|no|NO|No)
+            echo -e "${R}[ERROR]${N} Migration cancelled. Nothing was changed."
+            exit 1
+            ;;
+    esac
+fi
+
+echo -e "${Y}--- Lampac (Lampa media) QRAuth ---${N}"
+if [ "$LAMPAC_STATE" = "QRAUTH" ]; then
+    echo "Existing QRAuth configuration found; keeping init.conf and users.json unchanged."
+    LAMPAC_BOT_USERNAME=$(lampac_read '.DenyPage.tg_target' | sed 's/^@//')
+    LAMPAC_ADMIN_IDS_JSON=$(lampac_read '.QRAuthBot.admin_ids' | jq -c '. // []' 2>/dev/null || echo '[]')
+    [ -n "$LAMPAC_BOT_USERNAME" ] || { echo -e "${R}[ERROR]${N} Existing QRAuth config has no DenyPage.tg_target"; exit 1; }
+    if ! lampac_matches '((.QRAuthBot.admin_ids // []) | type == "array" and length > 0 and all(.[]; type == "number"))'; then
+        echo -e "${R}[ERROR]${N} Existing QRAuth config has invalid QRAuthBot.admin_ids"
+        exit 1
+    fi
+    if lampac_matches '.BaseModule.SkipModules | index("QRAuth")'; then
+        echo -e "${R}[ERROR]${N} Existing QRAuth config still lists QRAuth in BaseModule.SkipModules"
+        exit 1
+    fi
+else
+    DEFAULT_LAMPAC_TOKEN=$(lampac_read '.TelegramAuth.bot.token // .TelegramAuthBot.bot_token // ""')
+    DEFAULT_LAMPAC_USERNAME=$(lampac_read '(.TelegramAuth.bot.username // .LampaWeb.telegramAuthGate.botUsername // "")' | sed 's/^@//')
+    DEFAULT_LAMPAC_ADMINS=$(lampac_read '[(.TelegramAuth.owner_telegram_ids // .TelegramAuth.bot.owner_telegram_ids // .TelegramAuthBot.owner_telegram_ids // .QRAuthBot.admin_ids // [])[]] | map(tostring) | join(",")')
+
+    read -s -p "Lampac QRAuth bot token (from @BotFather): " LAMPAC_BOT_TOKEN; echo
+    [ -n "$LAMPAC_BOT_TOKEN" ] || LAMPAC_BOT_TOKEN="$DEFAULT_LAMPAC_TOKEN"
+    read -p "Lampac QRAuth bot username (without @)${DEFAULT_LAMPAC_USERNAME:+ [$DEFAULT_LAMPAC_USERNAME]}: " LAMPAC_BOT_USERNAME
+    LAMPAC_BOT_USERNAME=${LAMPAC_BOT_USERNAME:-$DEFAULT_LAMPAC_USERNAME}
+    LAMPAC_BOT_USERNAME=${LAMPAC_BOT_USERNAME#@}
+    read -p "Admin Telegram IDs (comma-separated, at least one)${DEFAULT_LAMPAC_ADMINS:+ [$DEFAULT_LAMPAC_ADMINS]}: " LAMPAC_ADMIN_IDS
+    LAMPAC_ADMIN_IDS=${LAMPAC_ADMIN_IDS:-$DEFAULT_LAMPAC_ADMINS}
+
+    [[ "$LAMPAC_BOT_TOKEN" =~ ^[0-9]+:[A-Za-z0-9_-]{30,}$ ]] || { echo -e "${R}[ERROR]${N} Invalid bot token (expected <id>:<secret>)"; exit 1; }
+    [[ "$LAMPAC_BOT_USERNAME" =~ ^[A-Za-z0-9_]{4,64}$ ]] || { echo -e "${R}[ERROR]${N} Invalid bot username"; exit 1; }
+    [ -n "$LAMPAC_ADMIN_IDS" ] || { echo -e "${R}[ERROR]${N} At least one admin Telegram ID is required"; exit 1; }
+
+    for id in ${LAMPAC_ADMIN_IDS//,/ }; do
+        [[ "$id" =~ ^[0-9]+$ ]] || { echo -e "${R}[ERROR]${N} Admin Telegram ID must be numeric: $id"; exit 1; }
+        LAMPAC_ADMIN_IDS_JSON=$(jq -c --argjson id "$id" '. + [$id]' <<<"$LAMPAC_ADMIN_IDS_JSON")
+    done
+    [ "$LAMPAC_ADMIN_IDS_JSON" != "[]" ] || { echo -e "${R}[ERROR]${N} At least one admin Telegram ID is required"; exit 1; }
+
+    GETME_JSON=$(curl -fsS --max-time 10 "https://api.telegram.org/bot${LAMPAC_BOT_TOKEN}/getMe" 2>/dev/null || true)
+    if ! echo "$GETME_JSON" | jq -e '.ok == true and (.result.username | type) == "string"' >/dev/null 2>&1; then
+        echo -e "${R}[ERROR]${N} Telegram getMe failed; check the bot token and server network"
+        exit 1
+    fi
+    ACTUAL_BOT_USERNAME=$(echo "$GETME_JSON" | jq -r '.result.username')
+    if [ "$(echo "$ACTUAL_BOT_USERNAME" | tr '[:upper:]' '[:lower:]')" != "$(echo "$LAMPAC_BOT_USERNAME" | tr '[:upper:]' '[:lower:]')" ]; then
+        echo -e "${R}[ERROR]${N} Bot username mismatch: token belongs to @$ACTUAL_BOT_USERNAME"
+        exit 1
+    fi
+fi
 echo -e "${Y}---------------------------------------------${N}"
 echo ""
 
@@ -792,11 +958,24 @@ case "${XHTTP_OBFS_CHOICE:-n}" in
 esac
 echo ""
 
-ADMIN_PATH="admin-$(head -c 8 /dev/urandom | base64 | tr -dc 'a-z0-9' | head -c 8)"
-SUB_PATH="sub-$(head -c 8 /dev/urandom | base64 | tr -dc 'a-z0-9' | head -c 8)"
-JSON_PATH="json-$(head -c 8 /dev/urandom | base64 | tr -dc 'a-z0-9' | head -c 8)"
-CLASH_PATH="clash-$(head -c 8 /dev/urandom | base64 | tr -dc 'a-z0-9' | head -c 8)"
-XHTTP_PATH="api/v$(shuf -i 1-999 -n 1)"
+OLD_ADMIN_PATH=""
+OLD_SUB_PATH=""
+OLD_JSON_PATH=""
+OLD_CLASH_PATH=""
+OLD_XHTTP_PATH=""
+if [ -f "$SERVER_DIR/Caddyfile" ]; then
+    OLD_ADMIN_PATH=$(grep -oP 'handle /\Kadmin-[a-z0-9]+' "$SERVER_DIR/Caddyfile" 2>/dev/null | head -1 || true)
+    OLD_SUB_PATH=$(grep -oP 'handle /\Ksub-[a-z0-9]+' "$SERVER_DIR/Caddyfile" 2>/dev/null | head -1 || true)
+    OLD_JSON_PATH=$(grep -oP 'handle /\Kjson-[a-z0-9]+' "$SERVER_DIR/Caddyfile" 2>/dev/null | head -1 || true)
+    OLD_CLASH_PATH=$(grep -oP 'handle /\Kclash-[a-z0-9]+' "$SERVER_DIR/Caddyfile" 2>/dev/null | head -1 || true)
+    OLD_XHTTP_PATH=$(grep -oP 'handle /\Kapi/v[0-9]+' "$SERVER_DIR/Caddyfile" 2>/dev/null | head -1 || true)
+fi
+
+ADMIN_PATH="${OLD_ADMIN_PATH:-admin-$(head -c 8 /dev/urandom | base64 | tr -dc 'a-z0-9' | head -c 8)}"
+SUB_PATH="${OLD_SUB_PATH:-sub-$(head -c 8 /dev/urandom | base64 | tr -dc 'a-z0-9' | head -c 8)}"
+JSON_PATH="${OLD_JSON_PATH:-json-$(head -c 8 /dev/urandom | base64 | tr -dc 'a-z0-9' | head -c 8)}"
+CLASH_PATH="${OLD_CLASH_PATH:-clash-$(head -c 8 /dev/urandom | base64 | tr -dc 'a-z0-9' | head -c 8)}"
+XHTTP_PATH="${OLD_XHTTP_PATH:-api/v$(shuf -i 1-999 -n 1)}"
 
 CLIENT_ID=$(cat /proc/sys/kernel/random/uuid)
 SUB_ID=$(head -c 16 /dev/urandom | md5sum | head -c 16)
@@ -818,7 +997,13 @@ echo -e "${Y}VLESS Encryption:${N} enabled by default"
 echo -e "${Y}XTLS flow:${N}   $VLESS_FLOW"
 echo ""
 
-echo -e "${G}[1/9]${N} Preparing directories..."
+echo -e "${G}[1/9]${N} Building images..."
+# Build before touching any config so a failed GHCR pull/build cannot leave a
+# half-migrated init.conf/users.json behind a still-running old container.
+(cd "$SERVER_DIR" && docker compose build --pull 3xui lampac)
+echo -e "  ${G}Images built${N}"
+
+echo -e "${G}[2/9]${N} Preparing directories..."
 mkdir -p "$SERVER_DIR/3x-ui/db"
 # Mirror upstream 3x-ui v3.11.0 owner-only storage: 0700 dir / 0600 files
 chmod 700 "$SERVER_DIR/3x-ui/db"
@@ -828,7 +1013,7 @@ done
 mkdir -p "$SERVER_DIR/caddy/data"
 echo -e "  ${G}Done${N}"
 
-echo -e "${G}[2/9]${N} Enabling BBR..."
+echo -e "${G}[3/9]${N} Enabling BBR..."
 if ! grep -q "net.core.default_qdisc=fq" /etc/sysctl.conf; then
     echo "net.core.default_qdisc=fq" | tee -a /etc/sysctl.conf
     echo "net.ipv4.tcp_congestion_control=bbr" | tee -a /etc/sysctl.conf
@@ -836,10 +1021,14 @@ if ! grep -q "net.core.default_qdisc=fq" /etc/sysctl.conf; then
 fi
 echo -e "  ${G}BBR enabled${N}"
 
-echo -e "${G}[3/9]${N} Generating Caddyfile from template..."
+echo -e "${G}[4/9]${N} Generating Caddyfile from template..."
 if [ ! -f "$SERVER_DIR/Caddyfile.template" ]; then
     echo -e "${R}[ERROR]${N} Caddyfile.template not found"
     exit 1
+fi
+rm -f "$SERVER_DIR/Caddyfile.pre-migration"
+if [ -f "$SERVER_DIR/Caddyfile" ]; then
+    cp -a "$SERVER_DIR/Caddyfile" "$SERVER_DIR/Caddyfile.pre-migration"
 fi
 cp "$SERVER_DIR/Caddyfile.template" "$SERVER_DIR/Caddyfile"
 sed -i "s|\$DOMAIN|$DOMAIN|g" "$SERVER_DIR/Caddyfile"
@@ -850,7 +1039,7 @@ sed -i "s|\$CLASH_PATH|$CLASH_PATH|g" "$SERVER_DIR/Caddyfile"
 sed -i "s|\$XHTTP_PATH|$XHTTP_PATH|g" "$SERVER_DIR/Caddyfile"
 echo -e "  ${G}Domain and paths updated${N}"
 
-echo -e "${G}[4/9]${N} Generating Caddy bcrypt hash..."
+echo -e "${G}[5/9]${N} Generating Caddy bcrypt hash..."
 read -s -p "Enter password for web basic_auth: " WEB_PASSWORD
 echo ""
 if ! command -v docker &> /dev/null; then
@@ -859,6 +1048,7 @@ if ! command -v docker &> /dev/null; then
 fi
 BCRYPT_HASH=$(docker run --rm -i caddy caddy hash-password <<< "$WEB_PASSWORD" 2>/dev/null) || {
     echo -e "${R}[ERROR]${N} Failed to generate bcrypt hash"
+    [ -f "$SERVER_DIR/Caddyfile.pre-migration" ] && cp -a "$SERVER_DIR/Caddyfile.pre-migration" "$SERVER_DIR/Caddyfile"
     exit 1
 }
 sed -i "s|\$WEB_PASSWORD_HASH|$BCRYPT_HASH|g" "$SERVER_DIR/Caddyfile"
@@ -874,11 +1064,12 @@ fi
 CADDY_VALIDATE_OUT=$(docker run --rm -v "$SERVER_DIR/Caddyfile:/etc/caddy/Caddyfile:ro" "$CADDY_IMAGE" caddy validate --config /etc/caddy/Caddyfile 2>&1) || {
     echo -e "${R}[ERROR]${N} Caddyfile validation failed:"
     echo "$CADDY_VALIDATE_OUT" | sed 's/^/    /'
+    [ -f "$SERVER_DIR/Caddyfile.pre-migration" ] && cp -a "$SERVER_DIR/Caddyfile.pre-migration" "$SERVER_DIR/Caddyfile"
     exit 1
 }
 echo -e "  ${G}Caddyfile is valid${N}"
 
-echo -e "${G}[5/9]${N} Configuring firewall..."
+echo -e "${G}[6/9]${N} Configuring firewall..."
 # On RHEL-family, firewalld and iptables-services conflict at runtime and
 # stopping firewalld wipes live rules — so disable it BEFORE applying ours.
 if { command -v dnf >/dev/null 2>&1 || command -v yum >/dev/null 2>&1; } && command -v systemctl >/dev/null 2>&1; then
@@ -923,76 +1114,174 @@ fi
 persist_firewall
 echo -e "  ${G}Firewall configured${N}"
 
-echo -e "${G}[6/9]${N} Configuring Lampac media service (Telegram gate)..."
-LAMPAC_CONF_DIR="$SERVER_DIR/lampac/config"
+echo -e "${G}[7/9]${N} Configuring Lampac (QRAuth)..."
 mkdir -p "$SERVER_DIR/lampac"/{config,database,cache,mods}
 
-GENERATE_LAMPAC=true
-if [ -f "$LAMPAC_CONF_DIR/init.conf" ]; then
-    read -p "Lampac config already exists. Recreate? [y/N]: " RECREATE
-    if [[ "$RECREATE" =~ ^[Yy]$ ]]; then GENERATE_LAMPAC=true; else GENERATE_LAMPAC=false; fi
+if docker ps --format '{{.Names}}' | grep -qx lampac; then
+    LAMPAC_WAS_RUNNING=true
 fi
 
-if [ "$GENERATE_LAMPAC" = true ]; then
-    MUTATIONS_SECRET=$(head -c 32 /dev/urandom | md5sum | head -c 32)
-    LAMPAC_PASSWD=$(head -c 32 /dev/urandom | md5sum | head -c 32)
+LAMPAC_SKIP_JSON='["Catalog","Tracks","Transcoding","WebLog","CacheMedia","ForkPlayerXML","MsxNative","Potok","TorrServer","TelegramAuth","TelegramAuthBot","SeriesNotify","OidcAuth"]'
+LAMPAC_SHARED_PASSWD=$(lampac_read '.accsdb.shared_passwd')
+if [ "${#LAMPAC_SHARED_PASSWD}" -lt 32 ]; then
+    LAMPAC_SHARED_PASSWD=$(head -c 32 /dev/urandom | md5sum | head -c 32)
+fi
 
-    jq -n \
+USERS_NONEMPTY=false
+if [ -f "$LAMPAC_CONF_DIR/users.json" ] && jq -e 'type == "array" and length > 0' "$LAMPAC_CONF_DIR/users.json" >/dev/null 2>&1; then
+    USERS_NONEMPTY=true
+fi
+RESET_USERS=false
+case "$LAMPAC_STATE" in
+    FRESH|LEGACY)
+        RESET_USERS=true
+        ;;
+    UNCONFIGURED)
+        if [ "$USERS_NONEMPTY" = true ]; then
+            read -p "Lampac users.json is not empty. Reset it for QRAuth? [y/N]: " RESET_LAMPAC_USERS
+            case "${RESET_LAMPAC_USERS:-n}" in
+                y|Y|yes|YES|Yes) RESET_USERS=true ;;
+                *) echo -e "  ${Y}Keeping existing users.json (backup is still created).${N}" ;;
+            esac
+        else
+            RESET_USERS=true
+        fi
+        ;;
+esac
+
+cd "$SERVER_DIR"
+LAMPAC_ROLLBACK_ARMED=true
+trap lampac_rollback ERR
+docker compose stop lampac >/dev/null 2>&1 || true
+
+LAMPAC_BACKUP_DIR="/root/serv-lampac-backup-$(date +%Y%m%d-%H%M%S)"
+mkdir -p "$LAMPAC_BACKUP_DIR"
+chmod 700 "$LAMPAC_BACKUP_DIR"
+for f in init.conf passwd users.json; do
+    [ -f "$LAMPAC_CONF_DIR/$f" ] && cp -a "$LAMPAC_CONF_DIR/$f" "$LAMPAC_BACKUP_DIR/$f"
+done
+if [ -f "$SERVER_DIR/Caddyfile.pre-migration" ]; then
+    cp -a "$SERVER_DIR/Caddyfile.pre-migration" "$LAMPAC_BACKUP_DIR/Caddyfile"
+elif [ -f "$SERVER_DIR/Caddyfile" ]; then
+    cp -a "$SERVER_DIR/Caddyfile" "$LAMPAC_BACKUP_DIR/Caddyfile"
+fi
+[ -d "$SERVER_DIR/lampac/database" ] && cp -a "$SERVER_DIR/lampac/database" "$LAMPAC_BACKUP_DIR/database"
+[ -f "$SERVER_DIR/lampac/config/current.conf" ] && cp -a "$SERVER_DIR/lampac/config/current.conf" "$LAMPAC_BACKUP_DIR/current.conf"
+docker cp lampac:/lampac/current.conf "$LAMPAC_BACKUP_DIR/current.conf" >/dev/null 2>&1 || true
+cp -a "$SERVER_DIR/docker-compose.yml" "$SERVER_DIR/setup.sh" "$LAMPAC_BACKUP_DIR/"
+[ -f "$SERVER_DIR/Caddyfile" ] && cp -a "$SERVER_DIR/Caddyfile" "$LAMPAC_BACKUP_DIR/Caddyfile.new"
+git -C "$SERVER_DIR" rev-parse HEAD > "$LAMPAC_BACKUP_DIR/git-head.txt" 2>/dev/null || true
+docker image inspect lampac-fork:7307e6c > "$LAMPAC_BACKUP_DIR/lampac-fork-inspect.json" 2>/dev/null || true
+if docker image inspect lampac-fork:7307e6c >/dev/null 2>&1; then
+    docker save -o "$LAMPAC_BACKUP_DIR/lampac-fork-7307e6c.tar" lampac-fork:7307e6c
+    gzip -f "$LAMPAC_BACKUP_DIR/lampac-fork-7307e6c.tar"
+    gzip -t "$LAMPAC_BACKUP_DIR/lampac-fork-7307e6c.tar.gz"
+else
+    echo -e "${Y}Warning:${N} old image lampac-fork:7307e6c is not present; rollback to the old behavior is limited."
+fi
+echo -e "  ${G}Backup written: $LAMPAC_BACKUP_DIR${N}"
+
+if [ "$LAMPAC_STATE" != "QRAUTH" ]; then
+    LAMPAC_INIT_JSON=$(jq -n \
       --arg bot_token "$LAMPAC_BOT_TOKEN" \
       --arg bot_username "$LAMPAC_BOT_USERNAME" \
-      --arg service_name "$LAMPAC_SERVICE_NAME" \
-      --arg mutations "$MUTATIONS_SECRET" \
-      --argjson owner "$OWNER_JSON" \
+      --argjson admins "$LAMPAC_ADMIN_IDS_JSON" \
+      --arg shared_passwd "$LAMPAC_SHARED_PASSWD" \
+      --argjson skip "$LAMPAC_SKIP_JSON" \
       '{
         listen: {ip:"127.0.0.1", port:9118},
-        BaseModule: {SkipModules: ["Catalog","Tracks","Transcoding","WebLog","CacheMedia","ForkPlayerXML","MsxNative","Potok","TorrServer"]},
-        accsdb: {enable: true},
-        TelegramAuth: {
+        openstat: {enable: true},
+        BaseModule: {SkipModules: $skip},
+        accsdb: {enable: true, shared_passwd: $shared_passwd, shared_daytime: 365},
+        QRAuthBot: {
           enable: true,
-          data_dir: "database/tgauth",
-          mutations_api_secret: $mutations,
-          owner_telegram_ids: $owner,
-          auto_provision_users: false,
-          auto_provision_role: "user",
-          accsdb_sync_group_admin: 100,
-          bot: {
-            enable: true,
-            token: $bot_token,
-            username: $bot_username,
-            display_name: $service_name,
-            owner_telegram_ids: $owner
-          }
+          bot_token: $bot_token,
+          admin_ids: $admins,
+          users_file_path: "users.json",
+          log_path: "tgbot.log"
+        },
+        DenyPage: {
+          tg_target: ("@" + $bot_username),
+          show_qr: true,
+          page_title: "Вход в Lampa",
+          page_subtitle: "Войдите через Telegram или по паролю.",
+          poster_wall: true,
+          poster_source: "trending"
         },
         KnownProxies: [{ip:"127.0.0.1",prefixLength:8}]
-      }' > "$LAMPAC_CONF_DIR/init.conf"
-    echo -e "  ${G}init.conf written${N}"
+      }')
 
-    echo "$LAMPAC_PASSWD" > "$LAMPAC_CONF_DIR/passwd"
-    printf '[]' > "$LAMPAC_CONF_DIR/users.json"
-    echo -e "  ${G}passwd + users.json written${N}"
+    printf '%s\n' "$LAMPAC_INIT_JSON" > "$LAMPAC_CONF_DIR/init.conf.tmp"
+    jq -e '
+      .openstat.enable == true and
+      .accsdb.enable == true and
+      (.accsdb.shared_passwd | type == "string" and length >= 32) and
+      .accsdb.shared_daytime == 365 and
+      .QRAuthBot.enable == true and
+      (.QRAuthBot.bot_token | test("^[0-9]+:[A-Za-z0-9_-]{30,}$")) and
+      (.QRAuthBot.admin_ids | type == "array" and length > 0 and all(.[]; type == "number")) and
+      .QRAuthBot.users_file_path == "users.json" and
+      .QRAuthBot.log_path == "tgbot.log" and
+      (.DenyPage.tg_target | test("^@[A-Za-z0-9_]{4,64}$")) and
+      (.BaseModule.SkipModules | index("QRAuth") | not) and
+      (.BaseModule.SkipModules | index("TelegramAuth")) and
+      (.BaseModule.SkipModules | index("TelegramAuthBot")) and
+      (.BaseModule.SkipModules | index("OidcAuth")) and
+      ((.LampaWeb.telegramAuthGate // {}) | (.enabled // false) == false) and
+      (has("TelegramAuth") | not)
+    ' "$LAMPAC_CONF_DIR/init.conf.tmp" >/dev/null
+    chmod 600 "$LAMPAC_CONF_DIR/init.conf.tmp"
+    chown 1000:1000 "$LAMPAC_CONF_DIR/init.conf.tmp"
+    mv "$LAMPAC_CONF_DIR/init.conf.tmp" "$LAMPAC_CONF_DIR/init.conf"
+    echo -e "  ${G}init.conf written${N}"
 else
-    echo -e "  ${Y}Keeping existing Lampac config${N}"
+    echo -e "  ${Y}Keeping existing QRAuth init.conf and users.json${N}"
+fi
+
+if [ ! -f "$LAMPAC_CONF_DIR/passwd" ]; then
+    head -c 32 /dev/urandom | md5sum | head -c 32 > "$LAMPAC_CONF_DIR/passwd.tmp"
+    chmod 600 "$LAMPAC_CONF_DIR/passwd.tmp"
+    chown 1000:1000 "$LAMPAC_CONF_DIR/passwd.tmp"
+    mv "$LAMPAC_CONF_DIR/passwd.tmp" "$LAMPAC_CONF_DIR/passwd"
+    echo -e "  ${G}root passwd generated${N}"
+fi
+
+if [ ! -f "$LAMPAC_CONF_DIR/users.json" ] || [ "$RESET_USERS" = true ]; then
+    printf '[]\n' > "$LAMPAC_CONF_DIR/users.json.tmp"
+    jq -e 'type == "array"' "$LAMPAC_CONF_DIR/users.json.tmp" >/dev/null
+    chmod 600 "$LAMPAC_CONF_DIR/users.json.tmp"
+    chown 1000:1000 "$LAMPAC_CONF_DIR/users.json.tmp"
+    mv "$LAMPAC_CONF_DIR/users.json.tmp" "$LAMPAC_CONF_DIR/users.json"
+    echo -e "  ${G}users.json reset${N}"
 fi
 
 chown -R 1000:1000 "$SERVER_DIR/lampac"
-[ -f "$LAMPAC_CONF_DIR/init.conf" ] && chmod 600 "$LAMPAC_CONF_DIR/init.conf"
-[ -f "$LAMPAC_CONF_DIR/passwd" ] && chmod 600 "$LAMPAC_CONF_DIR/passwd"
+chmod 600 "$LAMPAC_CONF_DIR/init.conf" "$LAMPAC_CONF_DIR/passwd" "$LAMPAC_CONF_DIR/users.json"
 echo -e "  ${G}permissions set (uid 1000, secrets 600)${N}"
 
-echo -e "${G}[7/9]${N} Starting services..."
-# Ensure the lampac fork submodule is present so `docker compose build` can
-# use ./external/lampac as the build context.
-git -C "$SERVER_DIR" submodule update --init external/lampac 2>/dev/null || git -C "$SERVER_DIR" submodule update --init --recursive 2>/dev/null || true
+echo -e "${G}[8/9]${N} Starting services..."
 cd "$SERVER_DIR"
-# Build before stopping the running stack, so a broken derived 3x-ui image
-# (for example an upstream URL change that the sponsor patch refuses) cannot
-# take a working installation down.
-docker compose build 3xui lampac
-docker compose down
-docker compose up -d
+docker compose up -d --remove-orphans
+if ! docker compose exec -T caddy caddy reload --config /etc/caddy/Caddyfile >/dev/null 2>&1; then
+    docker compose up -d --force-recreate caddy
+fi
+LAMPAC_HEALTH=""
+for _ in $(seq 1 30); do
+    LAMPAC_HEALTH=$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' lampac 2>/dev/null || true)
+    [ "$LAMPAC_HEALTH" = "healthy" ] && break
+    sleep 2
+done
+if [ "$LAMPAC_HEALTH" != "healthy" ]; then
+    echo -e "${R}[ERROR]${N} lampac did not become healthy (status: ${LAMPAC_HEALTH:-unknown})"
+    false
+fi
+LAMPAC_ROLLBACK_ARMED=false
+trap - ERR
+rm -f "$LAMPAC_CONF_DIR"/*.tmp
+rm -f "$SERVER_DIR/Caddyfile.pre-migration"
 echo -e "  ${G}Services started${N}"
 
-echo -e "${G}[8/9]${N} Configuring 3x-ui inbound, Host, and client via API..."
+echo -e "${G}[9/9]${N} Configuring 3x-ui inbound, Host, and client via API..."
 echo "  Waiting for 3x-ui to be ready (max 60s)..."
 MAX_RETRIES=30
 RETRY_COUNT=0
@@ -1237,6 +1526,6 @@ sleep 3
 rm "$COOKIE_FILE"
 echo -e "  ${G}Inbound, Host, and subscription configured via API${N}"
 
-echo -e "${G}[9/9] Done.${N}"
+echo -e "${G}Done.${N}"
 
 print_summary
