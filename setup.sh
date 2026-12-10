@@ -319,6 +319,17 @@ xui_json() {
         --data-binary @-
 }
 
+xui_post_form() {
+    local url="$1" data="$2"
+    local token
+    token=$(csrf_token)
+    curl -s --max-time 30 -b "$COOKIE_FILE" -c "$COOKIE_FILE" -X POST "$url" \
+        -H "Content-Type: application/x-www-form-urlencoded; charset=UTF-8" \
+        -H "X-Requested-With: XMLHttpRequest" \
+        -H "X-CSRF-Token: $token" \
+        --data-binary "$data"
+}
+
 xui_get_json() {
     local url="$1"
     local token
@@ -719,6 +730,241 @@ add_client() {
     rm "$COOKIE_FILE"
 }
 
+is_ipv4() {
+    local ip="$1" octet
+    [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
+    local IFS=.
+    for octet in $ip; do
+        [ "$((10#$octet))" -le 255 ] || return 1
+    done
+    return 0
+}
+
+# Send internet traffic through a second IP while clients keep connecting to
+# the entry IP: sets sendThrough on the freedom outbound and resolves targets
+# to IPv4 so an IPv4 exit cannot fail on an AAAA answer.
+exit_ip() {
+    print_banner
+    echo -e "${G}Configuring the egress IP of the direct outbound...${N}"
+    echo ""
+
+    check_installed || {
+        echo -e "${R}[ERROR]${N} Installation not found. Run without arguments to install."
+        exit 1
+    }
+
+    local target_ip=""
+    local clear=false
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --clear|clear) clear=true ;;
+            -*) echo -e "${R}[ERROR]${N} Unknown option: $1"; exit 1 ;;
+            *)
+                if [ -n "$target_ip" ]; then
+                    echo -e "${R}[ERROR]${N} Only one address is expected, got '$target_ip' and '$1'"
+                    exit 1
+                fi
+                target_ip="$1"
+                ;;
+        esac
+        shift
+    done
+    if [ "$clear" = true ] && [ -n "$target_ip" ]; then
+        echo -e "${R}[ERROR]${N} --clear does not take an address"
+        exit 1
+    fi
+
+    if [ "$clear" = false ]; then
+        if [ -z "$target_ip" ]; then
+            read -p "Egress IPv4 (second IP on this server): " target_ip
+        fi
+        if ! is_ipv4 "$target_ip"; then
+            echo -e "${R}[ERROR]${N} Invalid IPv4 address: $target_ip"
+            exit 1
+        fi
+        if ! ip -4 -o addr show | awk '{print $4}' | cut -d/ -f1 | grep -qx "$target_ip"; then
+            echo -e "${R}[ERROR]${N} $target_ip is not assigned to any local interface."
+            echo "  Attach the address on the host and make it survive reboot first (README → «Второй IP»)."
+            echo "  Current IPv4 addresses:"
+            ip -4 -o addr show | awk '{print "    "$2": "$4}'
+            exit 1
+        fi
+        echo "  Checking that the host can reach the internet from $target_ip..."
+        local egress_probe
+        egress_probe=$(curl -4 -s --max-time 10 --interface "$target_ip" https://ipwho.is/ 2>/dev/null \
+            | jq -r 'select(.success == true) | .ip' 2>/dev/null || true)
+        if [ "$egress_probe" != "$target_ip" ]; then
+            echo -e "${R}[ERROR]${N} Test request from $target_ip failed (answer: ${egress_probe:-none})."
+            echo "  The address is assigned, but outbound routing from it does not work."
+            echo "  Fix the gateway/route for the additional IP, then rerun."
+            exit 1
+        fi
+        echo -e "  ${G}[OK]${N} $target_ip is assigned and routes to the internet"
+
+        local domain resolved
+        domain=$(caddy_redir_domain)
+        resolved=$(getent ahostsv4 "$domain" 2>/dev/null | awk 'NR==1{print $1}')
+        if [ -n "$resolved" ] && [ "$resolved" = "$target_ip" ]; then
+            echo -e "${Y}Warning:${N} $domain resolves to $target_ip, which would become the egress IP."
+            echo "  Clients must connect to the entry IP; point the A record at the entry address."
+        fi
+    fi
+
+    local ADM
+    ADM=$(caddy_admin_prefix_segment)
+    if [ -z "$ADM" ]; then
+        echo -e "${R}[ERROR]${N} Could not determine the panel path from $SERVER_DIR/Caddyfile"
+        exit 1
+    fi
+    API_PREFIX="/$ADM"
+
+    local xui_user xui_pass
+    read -p "3x-ui Username: " xui_user
+    read -s -p "3x-ui Password: " xui_pass
+    echo ""
+
+    COOKIE_FILE=$(mktemp)
+    if ! xui_login "$xui_user" "$xui_pass"; then
+        echo -e "${R}[ERROR]${N} Login failed"
+        rm -f "$COOKIE_FILE"
+        exit 1
+    fi
+
+    local resp current test_url i
+    if ! resp=$(xui_json "http://127.0.0.1:2053${API_PREFIX}/panel/api/xray/" '{}'); then
+        echo -e "${R}[ERROR]${N} Failed to read the Xray template from 3x-ui"
+        rm -f "$COOKIE_FILE"
+        exit 1
+    fi
+    if ! printf '%s' "$resp" | jq -e 'type == "object" and (.obj | type == "string" or type == "object")' >/dev/null 2>&1; then
+        echo -e "${R}[ERROR]${N} Unexpected answer from 3x-ui (panel still booting or wrong panel path?)"
+        rm -f "$COOKIE_FILE"
+        exit 1
+    fi
+    test_url=$(printf '%s' "$resp" | jq -r '.obj | if type == "string" then (fromjson? // {}) else . end | .outboundTestUrl // empty' 2>/dev/null || true)
+    test_url=${test_url:-https://www.google.com/generate_204}
+    current=$(printf '%s' "$resp" | jq -c '.obj | if type == "string" then (fromjson? // {}) else . end | .xraySetting // empty' 2>/dev/null || true)
+    # Peel wrappers that older 3x-ui versions could leave in the template.
+    for i in 1 2 3; do
+        if printf '%s' "$current" | jq -e 'type == "object" and has("xraySetting")' >/dev/null 2>&1; then
+            current=$(printf '%s' "$current" | jq -c '.xraySetting')
+        else
+            break
+        fi
+    done
+    if ! printf '%s' "$current" | jq -e 'type == "object" and (.outbounds | type == "array")' >/dev/null 2>&1; then
+        echo -e "${R}[ERROR]${N} Unexpected Xray template from 3x-ui"
+        rm -f "$COOKIE_FILE"
+        exit 1
+    fi
+
+    local freedom_count chosen
+    freedom_count=$(printf '%s' "$current" | jq '[.outbounds[]? | select(.protocol == "freedom")] | length')
+    if [ "$freedom_count" -eq 0 ]; then
+        echo -e "${R}[ERROR]${N} No freedom outbound in the Xray template"
+        rm -f "$COOKIE_FILE"
+        exit 1
+    fi
+    if [ "$freedom_count" -eq 1 ]; then
+        chosen=$(printf '%s' "$current" | jq -r '.outbounds[] | select(.protocol == "freedom") | (.tag // "")')
+    elif printf '%s' "$current" | jq -e '[.outbounds[]? | select(.protocol == "freedom" and ((.tag // "") == "direct"))] | length > 0' >/dev/null; then
+        chosen="direct"
+    else
+        echo -e "${R}[ERROR]${N} Several freedom outbounds and none is tagged 'direct':"
+        printf '%s' "$current" | jq -r '.outbounds[]? | select(.protocol == "freedom") | "    tag=\(.tag // "—")"'
+        rm -f "$COOKIE_FILE"
+        exit 1
+    fi
+
+    local new_cfg
+    if [ "$clear" = true ]; then
+        new_cfg=$(printf '%s' "$current" | jq -c --arg tag "$chosen" '
+            .outbounds |= map(
+                if (.protocol == "freedom") and ((.tag // "") == $tag) then
+                    del(.sendThrough)
+                    | if ((.streamSettings.sockopt.domainStrategy // "") == "UseIPv4")
+                      then del(.streamSettings.sockopt.domainStrategy)
+                      | if (.streamSettings.sockopt | length) == 0 then del(.streamSettings.sockopt) else . end
+                      | if (.streamSettings | length) == 0 then del(.streamSettings) else . end
+                      else . end
+                else . end)')
+    else
+        new_cfg=$(printf '%s' "$current" | jq -c --arg tag "$chosen" --arg ip "$target_ip" '
+            .outbounds |= map(
+                if (.protocol == "freedom") and ((.tag // "") == $tag) then
+                    .sendThrough = $ip
+                    | .streamSettings = ((.streamSettings // {})
+                        | .sockopt = ((.sockopt // {}) | .domainStrategy = "UseIPv4"))
+                else . end)')
+    fi
+    if ! printf '%s' "$new_cfg" | jq -e 'type == "object" and (.outbounds | type == "array")' >/dev/null 2>&1; then
+        echo -e "${R}[ERROR]${N} Failed to build the updated Xray template"
+        rm -f "$COOKIE_FILE"
+        exit 1
+    fi
+
+    local form upd msg
+    form=$(jq -nr --arg v "$new_cfg" --arg u "$test_url" \
+        '"xraySetting=\($v | @uri)&outboundTestUrl=\($u | @uri)"')
+    upd=$(xui_post_form "http://127.0.0.1:2053${API_PREFIX}/panel/api/xray/update" "$form")
+    if ! printf '%s' "$upd" | jq_success; then
+        msg=$(printf '%s' "$upd" | jq -r '.msg // "unknown error"' 2>/dev/null)
+        echo -e "${R}[ERROR]${N} 3x-ui rejected the template: $msg"
+        rm -f "$COOKIE_FILE"
+        exit 1
+    fi
+
+    echo "  Restarting Xray..."
+    local csrf
+    csrf=$(csrf_token)
+    curl -s --max-time 15 -b "$COOKIE_FILE" -c "$COOKIE_FILE" -X POST \
+        "http://127.0.0.1:2053${API_PREFIX}/panel/api/server/restartXrayService" \
+        -H "Content-Type: application/json" \
+        -H "X-Requested-With: XMLHttpRequest" \
+        -H "X-CSRF-Token: $csrf" \
+        -d "{}" > /dev/null || true
+    sleep 3
+    rm -f "$COOKIE_FILE"
+
+    local runtime applied=""
+    if ! runtime=$(docker exec 3xui_app cat bin/config.json 2>/dev/null); then
+        echo -e "${R}[ERROR]${N} Cannot read the runtime Xray config (bin/config.json)"
+        echo "  Check the Xray log in the panel (Xray → Logs) or: docker logs 3xui_app --tail 50"
+        exit 1
+    fi
+    if ! docker exec 3xui_app sh -c 'for c in /proc/[0-9]*/comm; do [ "$(cat "$c" 2>/dev/null)" = xray ] && exit 0; done; exit 1' >/dev/null 2>&1; then
+        echo -e "${R}[ERROR]${N} Xray is not running after the restart"
+        echo "  Check the Xray log in the panel (Xray → Logs) or: docker logs 3xui_app --tail 50"
+        exit 1
+    fi
+    applied=$(printf '%s' "$runtime" \
+        | jq -r --arg tag "$chosen" '.outbounds[]? | select(.protocol == "freedom" and ((.tag // "") == $tag)) | (.sendThrough // "")' 2>/dev/null \
+        | head -1)
+    if [ "$clear" = true ]; then
+        if [ -n "$applied" ]; then
+            echo -e "${R}[ERROR]${N} sendThrough is still set at runtime: $applied"
+            exit 1
+        fi
+    elif [ "$applied" != "$target_ip" ]; then
+        echo -e "${R}[ERROR]${N} Runtime config does not show sendThrough=$target_ip (got: ${applied:-none})"
+        echo "  Check the Xray log in the panel (Xray → Logs) or: docker logs 3xui_app --tail 50"
+        exit 1
+    fi
+
+    echo ""
+    if [ "$clear" = true ]; then
+        echo -e "${G}Egress IP cleared${N} — the outbound uses the default source address again."
+    else
+        echo -e "${G}Egress configured${N}"
+        echo -e "  ${Y}Outbound:${N} freedom (tag: ${chosen:-<none>})"
+        echo -e "  ${Y}Exit IP:${N}  ${C}$target_ip${N}"
+        echo -e "  ${Y}DNS:${N}      keep the A record on the entry IP — clients connect there"
+        echo ""
+        echo "  Verify from a client: https://ipwho.is/ should show $target_ip."
+    fi
+    echo ""
+}
+
 show_status() {
     print_banner
     echo -e "${B}Docker Containers:${N}"
@@ -789,6 +1035,11 @@ def settings_obj:
     fi
 
     echo ""
+    if [ -n "$xui_config" ]; then
+        local egress
+        egress=$(printf '%s' "$xui_config" | jq -r '[.outbounds[]? | select((.sendThrough // "") != "") | "\(if (.tag // "") == "" then .protocol else .tag end) → \(.sendThrough)"] | join(", ")' 2>/dev/null)
+        [ -n "$egress" ] && echo -e "${B}Egress:${N} ${C}$egress${N}" && echo ""
+    fi
     if sqlite3 "$XUI_DB_PATH" <<<".exit" 2>/dev/null; then
         echo -e "${B}Settings:${N}"
         local subPath subURI webBase
@@ -810,12 +1061,15 @@ show_help() {
     echo "Commands:"
     echo -e "  (no args)      ${C}Full installation${N}  — setup everything from scratch"
     echo -e "  ${C}add-client${N}     ${Y}Add new client${N}      — add a client to existing installation"
+    echo -e "  ${C}exit-ip${N}        ${Y}Configure egress IP${N} — send outbound traffic via a second IP"
     echo -e "  ${C}status${N}         ${Y}Show status${N}         — display current configuration"
     echo -e "  ${C}help${N}           ${Y}Show help${N}"
     echo ""
     echo -e "${B}Examples:${N}"
     echo -e "  $0                    # Full install"
     echo -e "  $0 add-client         # Add new client"
+    echo -e "  $0 exit-ip            # Prompt for the second IP and route outbound traffic via it"
+    echo -e "  $0 exit-ip --clear    # Drop sendThrough and use the default source address"
     echo -e "  $0 status             # Show status"
     echo ""
 }
@@ -829,6 +1083,12 @@ case "${1:-install}" in
     add-client)
         ensure_jq
         add_client
+        exit 0
+        ;;
+    exit-ip)
+        ensure_jq
+        shift
+        exit_ip "$@"
         exit 0
         ;;
     status)
