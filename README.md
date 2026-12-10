@@ -252,6 +252,14 @@ git pull && docker compose build --pull lampac && docker compose up -d lampac
 
 В VLESS URI параметры `path`, `host` и `mode` передаются отдельно, `xPaddingBytes` дополнительно доступен как `x_padding_bytes`, а полный набор клиентских XHTTP-полей находится в URL-кодированном JSON-параметре `extra`.
 
+### Импорт подписки в podkop
+
+Отдельный конвертер из Xray JSON в sing-box не нужен:
+
+- **podkop-experimental** читает JSON-подписку 3x-ui напрямую: берёт серверы из `outbounds` вместе с VLESS Encryption, XHTTP, `xmux` и `downloadSettings`.
+- **podkop 0.7.x** с [podkop-engine](https://github.com/podkop-net/podkop-engine) `1.14.4-r26+` принимает VLESS-ссылку из подписки: `encryption` и полный набор XHTTP-полей в `extra` уже входят в неё.
+- **Стоковый sing-box** без VLESS Encryption и XHTTP не подключится ни по ссылке, ни по outbound JSON — нужен движок с поддержкой профиля.
+
 ### Sponsor-блокировка
 
 Панель 3x-ui сама запрашивает `sponsors.json` и логотипы спонсоров с GitHub raw; выключателя в настройках нет. Наш `3xui`-образ собирается локально из закреплённого upstream-образа (`Dockerfile.3xui`), а `scripts/patch-3xui-sponsors.py` на этапе сборки заменяет оба URL на такую же по длине заглушку в зарезервированной зоне `.invalid` (RFC 2606). Запрос падает на DNS, панель штатно показывает «рекламы нет»; остальные запросы — обновление панели, проверка Xray, geo-базы — не затрагиваются.
