@@ -8,8 +8,8 @@
 - Зарегистрированный и делегированный домен, например `mydomain.com`, который указывает на ваш VPS.
 - VPS с root-доступом и свободными портами `80` и `443`.
 - Docker и Docker Compose.
-- Токен и username Telegram-бота от [@BotFather](https://t.me/BotFather), минимум один Telegram ID администратора () — установщик требует их для QRAuth.
-- Серверная часть: **3x-ui v3.12.0** (собственный образ `serv-3xui` на базе upstream, закреплённого по digest) с **Xray-core v26.11.9** (поддержка `vlessenc`).
+- Токен и username Telegram-бота от [@BotFather](https://t.me/BotFather), минимум один Telegram ID администратора — установщик требует их для QRAuth.
+- Серверная часть: **3x-ui v3.13.0** (собственный образ `serv-3xui` на базе upstream, закреплённого по digest) с **Xray-core v26.12.22** (поддержка `vlessenc`).
 - Клиент должен быть совместим с **Xray-core v26.6.22+**: это минимум для полного профиля, потому что поля XHTTP `sessionIDTable`/`sessionIDLength` появились только в v26.6.22. Клиент должен поддерживать:
   - **VLESS Encryption**;
   - **XHTTP**;
@@ -215,7 +215,7 @@ cd /opt/serv
 
 ## Lampac (Lampa)
 
-Установщик собирает локальный образ `serv-lampac` из официального [Lampac NextGen](https://github.com/lampac-nextgen/lampac) `1.91.1`, закреплённого по digest. `Dockerfile.lampac` — тонкий derived-образ: он только включает модуль [QRAuth](https://docs.lampac.dev/modules/qr-auth), который в upstream по умолчанию выключен. Сабмодуля и форка больше нет.
+Установщик собирает локальный образ `serv-lampac` из официального [Lampac NextGen](https://github.com/lampac-nextgen/lampac) `1.93.2`, закреплённого по digest. `Dockerfile.lampac` — тонкий derived-образ: он включает модули [QRAuth](https://docs.lampac.dev/modules/qr-auth) и `AdminPanel`, которые в upstream по умолчанию выключены. Сабмодуля и форка больше нет. `OidcAuth` намеренно не включается (остаётся `"enable": false` в манифесте и входит в `BaseModule.SkipModules` в `init.conf`): он перезаписывает тот же `plugins/override/deny.js`, что и QRAuth, а ключи его админ-сессий лежат в немонтируемом у нас `/lampac/data`.
 
 Контейнер `lampac` слушает `127.0.0.1:9118`. Caddy отдаёт его на корне домена: всё, что не совпало с маршрутами панели, подписок и XHTTP, уходит в Lampac. `/adminpanel*` закрыт тем же Basic Auth, что и панель 3x-ui.
 
@@ -264,7 +264,26 @@ git pull && docker compose build --pull lampac && docker compose up -d lampac
 
 Панель 3x-ui сама запрашивает `sponsors.json` и логотипы спонсоров с GitHub raw; выключателя в настройках нет. Наш `3xui`-образ собирается локально из закреплённого upstream-образа (`Dockerfile.3xui`), а `scripts/patch-3xui-sponsors.py` на этапе сборки заменяет оба URL на такую же по длине заглушку в зарезервированной зоне `.invalid` (RFC 2606). Запрос падает на DNS, панель штатно показывает «рекламы нет»; остальные запросы — обновление панели, проверка Xray, geo-базы — не затрагиваются.
 
-Сборка fail-closed: если upstream сменит URL, `docker compose build --pull 3xui` завершится ошибкой, а не соберёт непропатченную панель. Поэтому обновление 3x-ui — это `git pull && docker compose build --pull 3xui && docker compose up -d 3xui`, а не `docker compose pull` (локальный образ не тянется из реестра).
+Сборка fail-closed: если upstream сменит URL, `docker compose build --pull 3xui` завершится ошибкой, а не соберёт непропатченную панель. Поэтому обновление 3x-ui — это `git pull && docker compose build --pull 3xui && docker compose up -d 3xui`, а не `docker compose pull` (локальный образ не тянется из реестра). В `Dockerfile.lampac` URL спонсоров не используются: он только включает `QRAuth` и `AdminPanel` в их `manifest.json`.
+
+### Что важно при обновлении до 3x-ui v3.13.0 и Lampac 1.93.2
+
+Совместимость проверена по исходникам `v3.12.0...v3.13.0` (Xray-core `26.11.9...26.12.22`) и `1.91.1...1.93.2`, а также на живом стенде поверх существующей БД и `init.conf`:
+
+- **Бэкап БД перед обновлением 3x-ui.** В v3.13.0 одноразовые миграции (например, `client_inbounds.incarnation` и owner-guard триггеры) идут на старте панели, и ошибка в них останавливает старт до следующего запуска. Перед `up -d 3xui` сделайте консистентный бэкап:
+  ```bash
+  sqlite3 3x-ui/db/x-ui.db ".backup '/root/x-ui.db.pre-3.13'"
+  ```
+- **Наш профиль не затронут ломающими изменениями ядра 26.12.22.** Мы используем `VLESS + XHTTP (stream-up)` через abstract UDS `@uds_xhttp` с PROXY protocol v2, VLESS Encryption и `xtls-rprx-vision` — XDRIVE и маска `xmc` (у которых сменился wire-формат) не используются, а плоский формат Trojan/Shadowsocks в JSON-подписках на VLESS не влияет (`genVless` уже плоский, `subJsonMux` у нас пустой). Минимум клиента `v26.6.22+` остаётся достаточным. PostgreSQL lock тоже не касается нас: используется SQLite.
+- **API и контракты `setup.sh` совместимы.** `/csrf-token`, `/login`, `getNewVlessEnc`, `inbounds/add`, `hosts/*`, `clients/add`, `setting/all|update|updateUser`, `/panel/api/xray/` и `xray/update` работают как в 3.12.0 (CSRF, cookie-сессия, ответы `Host` group и VLESS Encryption без изменений). Анонимный запрос страницы панели теперь получает `401` + форму входа вместо редиректа — на `curl` в `setup.sh` это не влияет.
+- **Новый цикл перезапуска Xray безопаснее и дольше.** Панель тестирует конфиг до остановки старого ядра, проверяет готовность слушателей (abstract UDS `@uds_xhttp` распознаётся корректно) и при неудаче поднимает предыдущий конфиг. Поэтому в `exit-ip` вместо фиксированных 3 секунд теперь опрос процесса Xray и `sendThrough` в `bin/config.json` до 30 секунд. В Xray 26.12.22 на один XHTTP session-id разрешён только один GET (`duplicate GET` → 403) — обычный XHTTP/xmux-клиент этого не нарушает.
+- **Warnings `finalRules` и `blackhole` при старте Xray — ожидаемы.** Дефолтный шаблон самого 3x-ui v3.13.0 всё ещё содержит `finalRules` и `blackhole`; ядро 26.12.22 печатает `deprecated`-предупреждение и внутренне преобразует их в `firewall`/блокирующий `freedom`. На работу прокси и `exit-ip` (`sendThrough` на `freedom`) это не влияет.
+- **Geo-базы.** Базовые `geoip.dat`/`geosite.dat` (включая `geoip:private` из дефолтного шаблона) в образе остались. Региональные `geoip_RU`/`geosite_RU`/`geoip_IR`/`geosite_IR` убраны из образа и скачиваются с GitHub в фоне только при правилах вида `ext:geoip_RU.dat:...` (до загрузки Xray с таким правилом не стартует). Ни `setup.sh`, ни серверный шаблон такие правила не создают (`geoip:ru` в `subJsonRules` исполняется клиентом, а не серверным Xray).
+- **Lampac 1.93.2.** В `init.conf` ничего менять не нужно: схема `QRAuthBot`, `DenyPage`, `accsdb`, `openstat`, `SkipModules`, права UID/GID `1000` и `current.conf` (только выходной снимок, при старте пересоздаётся из `base.conf` + `init.conf`) совместимы. `QRAuth` и его маршруты `/tgbot/qr/*` не изменились; `AdminPanel` продолжает использовать root-cookie `accspasswd` (добавился лишь `returnUrl` при редиректе на логин). Из заметного в релизах `1.92.0`–`1.93.2`:
+  - security-фиксы `1.93.0`: экранирование на bind-страницах `OnlinePaid`, сериализация тела `PidTor`, удаление лишних роутов унаследованных методов контроллеров (наши `/tgbot/qr/*`, `/adminpanel`, `/stats`, `/proxy*` объявлены явно и не затронуты), `Content-Security-Policy: sandbox` на ответах `/proxy*` и очистка серверных cookie (`accspasswd`, `aesgcmkey`, `loguser_session`) при проксировании в `CubProxy`;
+  - `HEAD`, `If-Range`, `Range` и ответы `206`/`416` в ProxyAPI и TorrServer — корректная перемотка и HLS/DASH/MP4;
+  - исправления Spectre (HLS-токены, WS-сессии, параллельный playback), Kinobase (проксирование каждого зеркала и Linux User-Agent), Videoseed (перевод по audioId), CDNvideohub и Gencit (корректный отказ вместо 500 при пустом плейлисте);
+  - новый источник `Lift` (в upstream включён по умолчанию; если не нужен, добавьте `"Lift"` в `BaseModule.SkipModules` в `lampac/config/init.conf`). Отдельные handle `/lampainit.js` в Caddyfile не нужны: Lampac сам отдаёт `Cache-Control: no-cache, no-store, must-revalidate`.
 
 ## Архитектура
 

@@ -923,23 +923,38 @@ exit_ip() {
         -H "X-Requested-With: XMLHttpRequest" \
         -H "X-CSRF-Token: $csrf" \
         -d "{}" > /dev/null || true
-    sleep 3
     rm -f "$COOKIE_FILE"
 
-    local runtime applied=""
-    if ! runtime=$(docker exec 3xui_app cat bin/config.json 2>/dev/null); then
-        echo -e "${R}[ERROR]${N} Cannot read the runtime Xray config (bin/config.json)"
-        echo "  Check the Xray log in the panel (Xray → Logs) or: docker logs 3xui_app --tail 50"
-        exit 1
-    fi
-    if ! docker exec 3xui_app sh -c 'for c in /proc/[0-9]*/comm; do [ "$(cat "$c" 2>/dev/null)" = xray ] && exit 0; done; exit 1' >/dev/null 2>&1; then
+    # 3x-ui v3.13.0 tests the candidate config and verifies listener readiness
+    # before confirming the restart, so a fixed 3s sleep can race the new core.
+    local runtime="" applied="" xray_up=false expected_ip="$target_ip"
+    [ "$clear" = true ] && expected_ip=""
+    for _ in $(seq 1 30); do
+        if docker exec 3xui_app sh -c 'for c in /proc/[0-9]*/comm; do [ "$(cat "$c" 2>/dev/null)" = xray ] && exit 0; done; exit 1' >/dev/null 2>&1; then
+            xray_up=true
+            runtime=$(docker exec 3xui_app cat bin/config.json 2>/dev/null || true)
+            if [ -n "$runtime" ]; then
+                applied=$(printf '%s' "$runtime" \
+                    | jq -r --arg tag "$chosen" '.outbounds[]? | select(.protocol == "freedom" and ((.tag // "") == $tag)) | (.sendThrough // "")' 2>/dev/null \
+                    | head -1)
+                if [ "$applied" = "$expected_ip" ]; then
+                    break
+                fi
+            fi
+        fi
+        sleep 1
+    done
+
+    if [ "$xray_up" != "true" ]; then
         echo -e "${R}[ERROR]${N} Xray is not running after the restart"
         echo "  Check the Xray log in the panel (Xray → Logs) or: docker logs 3xui_app --tail 50"
         exit 1
     fi
-    applied=$(printf '%s' "$runtime" \
-        | jq -r --arg tag "$chosen" '.outbounds[]? | select(.protocol == "freedom" and ((.tag // "") == $tag)) | (.sendThrough // "")' 2>/dev/null \
-        | head -1)
+    if [ -z "$runtime" ]; then
+        echo -e "${R}[ERROR]${N} Cannot read the runtime Xray config (bin/config.json)"
+        echo "  Check the Xray log in the panel (Xray → Logs) or: docker logs 3xui_app --tail 50"
+        exit 1
+    fi
     if [ "$clear" = true ]; then
         if [ -n "$applied" ]; then
             echo -e "${R}[ERROR]${N} sendThrough is still set at runtime: $applied"
@@ -1147,7 +1162,7 @@ LAMPAC_ADMIN_IDS_JSON="[]"
 
 if [ "$LAMPAC_STATE" = "LEGACY" ]; then
     echo -e "${Y}--- Lampac: legacy TelegramAuth configuration found ---${N}"
-    echo "Upstream Lampac 1.91.1 does not use the fork's TelegramAuth.bot block."
+    echo "Upstream Lampac 1.93.2 does not use the fork's TelegramAuth.bot block."
     echo "The migration backs up config/users/database, switches to QRAuth and resets users.json."
     read -p "Migrate Lampac to upstream + QRAuth now? [Y/n]: " LAMPAC_MIGRATE
     case "${LAMPAC_MIGRATE:-y}" in

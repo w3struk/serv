@@ -12,13 +12,13 @@ services:
     3xui:
         # Built locally from the pinned upstream image; the build redirects the
         # panel's sponsor URLs to .invalid (see Dockerfile.3xui). Rebuild on every
-        # 3x-ui bump: docker compose build 3xui && docker compose up -d 3xui.
+        # 3x-ui bump: docker compose build --pull 3xui && docker compose up -d 3xui.
         build:
             context: .
             dockerfile: Dockerfile.3xui
             args:
-                XUI_IMAGE: ghcr.io/mhsanaei/3x-ui:v3.12.0@sha256:5c7afa4188dcc2220b3f8a19993b0a8c8f9ff1804803259d3dad2595bc7c9ed5
-        image: serv-3xui:3.12.0
+                XUI_IMAGE: ghcr.io/mhsanaei/3x-ui:v3.13.0@sha256:d67f2c5eaf7e7fb137541cb747ff4879393558dc48c8d8746d085ea151c052b2
+        image: serv-3xui:3.13.0
         pull_policy: build
         container_name: 3xui_app
         restart: unless-stopped
@@ -31,15 +31,15 @@ services:
         tty: true
 
     # Lampac media service (Lampa backend) — catch-all domain route via Caddy.
-    # Built from the pinned official image; Dockerfile.lampac only enables QRAuth.
+    # Built from the pinned official image; Dockerfile.lampac enables QRAuth and AdminPanel.
     # Container runs as uid/gid 1000; host paths under ./lampac must be owned 1000:1000.
     lampac:
         build:
             context: .
             dockerfile: Dockerfile.lampac
             args:
-                LAMPAC_IMAGE: ghcr.io/lampac-nextgen/lampac@sha256:302f48b23f2e558d86807d717a027771259ba765b11a9b235d145fbff62ab484
-        image: serv-lampac:1.91.1
+                LAMPAC_IMAGE: ghcr.io/lampac-nextgen/lampac@sha256:1d40bef59274c5f9fcdde35e4a7edebde030c40f1120e5560ee62b1f6b5f2794
+        image: serv-lampac:1.93.2
         pull_policy: build
         container_name: lampac
         restart: unless-stopped
