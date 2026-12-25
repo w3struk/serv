@@ -198,6 +198,63 @@ persist_firewall() {
     fi
 }
 
+# Enable BBR with fq and verify it in the running kernel, not just on disk.
+# On Debian 13 (systemd-sysctl) /etc/sysctl.conf is not applied at boot when
+# drop-ins are used — only /etc/sysctl.d/*.conf is — and tcp_bbr stays unloaded
+# until modprobe/modules-load pulls it in, so setting the sysctl alone fails.
+ensure_bbr() {
+    local sysctl_file="${SERV_BBR_SYSCTL_FILE:-/etc/sysctl.d/99-serv-bbr.conf}"
+    local modules_file="${SERV_BBR_MODULES_FILE:-/etc/modules-load.d/serv-bbr.conf}"
+
+    if command -v modprobe >/dev/null 2>&1; then
+        modprobe tcp_bbr >/dev/null 2>&1 || true
+    fi
+
+    local avail
+    avail=$(sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null || true)
+    if [[ " $avail " != *" bbr "* ]]; then
+        echo -e "${R}[ERROR]${N} Kernel does not provide BBR (tcp_available_congestion_control: ${avail:-unknown})" >&2
+        return 1
+    fi
+
+    mkdir -p "$(dirname "$sysctl_file")" "$(dirname "$modules_file")"
+    if [ ! -f "$modules_file" ] || ! grep -qx 'tcp_bbr' "$modules_file" 2>/dev/null; then
+        printf 'tcp_bbr\n' > "$modules_file"
+    fi
+
+    cat > "$sysctl_file" <<'EOF'
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+EOF
+
+    sysctl -w net.core.default_qdisc=fq >/dev/null 2>&1 || {
+        echo -e "${R}[ERROR]${N} Failed to apply net.core.default_qdisc=fq" >&2
+        return 1
+    }
+    sysctl -w net.ipv4.tcp_congestion_control=bbr >/dev/null 2>&1 || {
+        echo -e "${R}[ERROR]${N} Failed to apply net.ipv4.tcp_congestion_control=bbr" >&2
+        return 1
+    }
+
+    local cc qdisc
+    cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)
+    qdisc=$(sysctl -n net.core.default_qdisc 2>/dev/null || true)
+    if [ "$cc" != "bbr" ] || [ "$qdisc" != "fq" ]; then
+        echo -e "${R}[ERROR]${N} BBR verification failed (congestion_control=${cc:-unknown}, qdisc=${qdisc:-unknown})" >&2
+        return 1
+    fi
+
+    if [ "$sysctl_file" = "/etc/sysctl.d/99-serv-bbr.conf" ] && [ -f /etc/sysctl.conf ]; then
+        if grep -Eq '^[[:space:]]*net\.ipv4\.tcp_congestion_control[[:space:]]*=[[:space:]]*[^#[:space:]]+' /etc/sysctl.conf \
+            && ! grep -Eq '^[[:space:]]*net\.ipv4\.tcp_congestion_control[[:space:]]*=[[:space:]]*bbr[[:space:]]*$' /etc/sysctl.conf; then
+            echo -e "${Y}Warning:${N} /etc/sysctl.conf sets a different tcp_congestion_control (it applies only on sysctl -p / sysctl --system)." >&2
+        fi
+    fi
+
+    echo -e "  ${G}[OK]${N} BBR active (tcp_congestion_control=bbr, default_qdisc=fq; persisted in $sysctl_file and $modules_file)"
+    return 0
+}
+
 jq_success() {
     jq -e '.success == true' >/dev/null 2>&1
 }
@@ -1067,6 +1124,16 @@ def settings_obj:
     else
         echo -e "  ${Y}Settings:${N}      DB not readable: $XUI_DB_PATH (check permissions / root)"
     fi
+
+    echo ""
+    local cc qdisc
+    cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo "unknown")
+    qdisc=$(sysctl -n net.core.default_qdisc 2>/dev/null || echo "unknown")
+    if [ "$cc" = "bbr" ] && [ "$qdisc" = "fq" ]; then
+        echo -e "${B}Kernel TCP:${N} ${G}bbr${N} (qdisc: $qdisc)"
+    else
+        echo -e "${B}Kernel TCP:${N} ${Y}$cc${N} (qdisc: $qdisc — BBR not active, run '$0 bbr')"
+    fi
     echo ""
 }
 
@@ -1077,6 +1144,7 @@ show_help() {
     echo -e "  (no args)      ${C}Full installation${N}  — setup everything from scratch"
     echo -e "  ${C}add-client${N}     ${Y}Add new client${N}      — add a client to existing installation"
     echo -e "  ${C}exit-ip${N}        ${Y}Configure egress IP${N} — send outbound traffic via a second IP"
+    echo -e "  ${C}bbr${N}            ${Y}Enable BBR${N}          — load tcp_bbr and enable BBR + fq persistently"
     echo -e "  ${C}status${N}         ${Y}Show status${N}         — display current configuration"
     echo -e "  ${C}help${N}           ${Y}Show help${N}"
     echo ""
@@ -1085,6 +1153,7 @@ show_help() {
     echo -e "  $0 add-client         # Add new client"
     echo -e "  $0 exit-ip            # Prompt for the second IP and route outbound traffic via it"
     echo -e "  $0 exit-ip --clear    # Drop sendThrough and use the default source address"
+    echo -e "  $0 bbr                # Enable and verify BBR + fq without reinstalling"
     echo -e "  $0 status             # Show status"
     echo ""
 }
@@ -1104,6 +1173,10 @@ case "${1:-install}" in
         ensure_jq
         shift
         exit_ip "$@"
+        exit 0
+        ;;
+    bbr)
+        ensure_bbr
         exit 0
         ;;
     status)
@@ -1289,12 +1362,7 @@ mkdir -p "$SERVER_DIR/caddy/data"
 echo -e "  ${G}Done${N}"
 
 echo -e "${G}[3/9]${N} Enabling BBR..."
-if ! grep -q "net.core.default_qdisc=fq" /etc/sysctl.conf; then
-    echo "net.core.default_qdisc=fq" | tee -a /etc/sysctl.conf
-    echo "net.ipv4.tcp_congestion_control=bbr" | tee -a /etc/sysctl.conf
-    sysctl -p >/dev/null 2>&1
-fi
-echo -e "  ${G}BBR enabled${N}"
+ensure_bbr
 
 echo -e "${G}[4/9]${N} Generating Caddyfile from template..."
 if [ ! -f "$SERVER_DIR/Caddyfile.template" ]; then

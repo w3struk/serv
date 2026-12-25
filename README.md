@@ -121,7 +121,7 @@ bash <(wget -qO- https://raw.githubusercontent.com/w3struk/serv/main/setup.sh)
 - включает подписки VLESS, JSON и Clash/Mihomo;
 - прячет панель за Caddy Basic Auth и случайным путём;
 - собирает и запускает Lampac с QR-авторизацией через Telegram (QRAuth);
-- настраивает BBR и firewall.
+- настраивает BBR (`fq` + `tcp_bbr` через `sysctl.d` и `modules-load.d`, с проверкой в ядре) и firewall.
 
 ## Управление
 
@@ -131,11 +131,22 @@ bash <(wget -qO- https://raw.githubusercontent.com/w3struk/serv/main/setup.sh)
 ./setup.sh                  # первоначальная установка, интерактивный режим
 ./setup.sh add-client       # добавление нового клиента к существующей установке
 ./setup.sh exit-ip          # выход в интернет через второй IP сервера
-./setup.sh status           # статус контейнеров, ссылки, inbound-ы и настройки
+./setup.sh bbr              # включить BBR + fq и проверить, что ядро реально их использует
+./setup.sh status           # статус контейнеров, ссылки, inbound-ы, настройки и состояние BBR
 ./setup.sh help             # справка по командам скрипта
 ```
 
 Для inbound будет показано `vlessenc=on`.
+
+### BBR на существующем сервере
+
+`./setup.sh bbr` включает BBR без переустановки и без перезапуска контейнеров:
+
+- подгружает модуль `tcp_bbr` через `modprobe` и прописывает его в `/etc/modules-load.d/serv-bbr.conf`, чтобы модуль загружался при каждой загрузке **до** `systemd-sysctl` (иначе `bbr` отсутствует в `tcp_available_congestion_control` и sysctl не может переключить алгоритм);
+- пишет `net.core.default_qdisc = fq` и `net.ipv4.tcp_congestion_control = bbr` в `/etc/sysctl.d/99-serv-bbr.conf` (в Debian 13 `systemd-sysctl` при загрузке читает `/etc/sysctl.d/*.conf`, а не `/etc/sysctl.conf`, поэтому одной записи в `/etc/sysctl.conf` недостаточно);
+- сразу применяет оба параметра через `sysctl -w` и проверяет чтением из ядра, что `net.ipv4.tcp_congestion_control` стал `bbr`, а `net.core.default_qdisc` — `fq`. Если ядро не поддерживает BBR или значение не применилось, команда завершается ошибкой, а не печатает ложное «BBR enabled».
+
+После этого BBR используется новыми TCP-соединениями клиентов (уже установленные соединения переключатся при переподключении). Текущее состояние видно и в `./setup.sh status` (строка `Kernel TCP`).
 
 ### Docker-команды
 
