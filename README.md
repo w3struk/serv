@@ -352,6 +352,8 @@ PROXY v2 и XHTTP-маршрут относятся только к Xray. Пан
 
 3x-ui хранит все параметры XHTTP в inbound, чтобы передавать их клиентам через подписки. `StripInboundXhttpClientFields` вырезает клиентские поля перед отправкой в xray-core runtime: сервер их не видит, но подписки их получают.
 
+Серверный параметр **`h2Params`** — наоборот: нужен ядру на сервере и **не** передаётся клиентам (`internal/sub/json_service.go` вырезает его из JSON-подписок, а `StripInboundXhttpClientFields` оставляет в runtime). `setup.sh` задаёт `maxReceiveBufferPerStream` = 6 МиБ и `maxReceiveBufferPerConnection` = 64 МиБ вместо дефолтного окна Go HTTP/2 в 1 МиБ на поток и 1 МиБ на соединение. Это снижает риск взаимной блокировки параллельных `stream-up` upload, когда Caddy мультиплексирует запросы нескольких клиентов в общие h2c-соединения к UDS `@uds_xhttp` ([Xray #7719](https://github.com/XTLS/Xray-core/issues/7719)). Окна `h2Params` влияют только на буферы HTTP/2 между Caddy и Xray: они **не устраняют потери или шейпинг TCP на внешнем пути клиент↔сервер**. На существующем inbound установщик при `git pull` параметр не пересоздаёт — добавьте его в JSON `streamSettings` через панель/API/MCP (сохраняя остальные ключи `streamSettings` и `settings` без изменений) и перезапустите Xray.
+
 Легенда: `нет` в колонке `setup.sh` означает «не задаёт установщик», а не «не поддерживается». `опц.` — включается только при advanced XHTTP padding obfuscation.
 
 <details>
@@ -373,6 +375,7 @@ PROXY v2 и XHTTP-маршрут относятся только к Xray. Пан
 | `scMaxBufferedPosts` | Сервер | packet-up, stream-up | Max Buffered Upload | да: `30` | Максимум буферизованных POST на соединение. Default: 30. Используется в packet-up и stream-up |
 | `scStreamUpServerSecs` | Сервер | stream-up | Stream-Up Server | да: `20-80` | Keepalive padding в stream-up (default: `"20-80"`) |
 | `serverMaxHeaderBytes` | Сервер | Все | Server Max Header Bytes | опц.: `16384` при advanced obfs | Лимит размера заголовков (default: 8192) |
+| `h2Params` | Сервер | Все | только JSON в `streamSettings` (нет поля в UI) | да: `6 / 64` МиБ | Окна приёма HTTP/2 сервера: `maxReceiveBufferPerStream: 6291456` и `maxReceiveBufferPerConnection: 67108864` |
 | `noSSEHeader` | Сервер | Все | No SSE Header | нет | Подавляет SSE-заголовок в ответе |
 | `uplinkHTTPMethod` | Клиент | Все | Uplink HTTP Method | нет | HTTP-метод для загрузки: `POST`, `PUT`, `GET` (только packet-up) |
 | `sessionIDPlacement` | Оба | packet-up, stream-up | Session ID Placement | нет | Размещение session ID: `path`, `header`, `cookie`, `query`. Не используется в stream-one |

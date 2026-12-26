@@ -486,6 +486,14 @@ build_xhttp_payload() {
                 sessionIDLength: "16-32",
                 scStreamUpServerSecs: "20-80",
                 scMaxBufferedPosts: 30,
+                # Server-only receive windows (6 MiB stream / 64 MiB connection).
+                # Avoids Go h2 default 1 MiB connection-window stalls when Caddy
+                # multiplexes stream-up uploads over shared h2c UDS connections.
+                # 3x-ui strips h2Params from client JSON subscriptions.
+                h2Params: {
+                    maxReceiveBufferPerStream: 6291456,
+                    maxReceiveBufferPerConnection: 67108864
+                },
                 enableXmux: true,
                 xmux: {
                     maxConcurrency: "",
