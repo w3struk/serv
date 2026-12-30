@@ -413,8 +413,34 @@ xui_login() {
     echo "$resp" | jq_success
 }
 
+# Force the client VLESS Encryption string into 1-RTT mode: rewrite only the
+# third dot-separated segment (0rtt -> 1rtt), preserving the mode, any padding
+# segments and all key material byte-for-byte. The server decryption string
+# (ticket lifetime such as 600s) is never passed through here. Mirrors the
+# upstream setVlessEncryptionRttMode helper (3x-ui PR #7864). Prints the
+# rewritten string; returns non-zero on an unexpected format.
+force_client_encryption_1rtt() {
+    local IFS='.'
+    local -a parts
+    read -ra parts <<< "$1"
+    [ "${#parts[@]}" -ge 4 ] || return 1
+    [ "${parts[0]}" = "mlkem768x25519plus" ] || return 1
+    case "${parts[2]}" in
+        1rtt)
+            printf '%s\n' "$1"
+            ;;
+        0rtt)
+            parts[2]="1rtt"
+            printf '%s\n' "${parts[*]}"
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
 generate_vlessenc_pair() {
-    local resp pair dec enc
+    local resp pair dec enc enc_1rtt
 
     if ! resp=$(xui_get_json "http://127.0.0.1:2053${API_PREFIX}/panel/api/server/getNewVlessEnc"); then
         echo -e "${R}[ERROR]${N} Failed to request VLESS Encryption pair from 3x-ui" >&2
@@ -438,6 +464,16 @@ generate_vlessenc_pair() {
         echo -e "${R}[ERROR]${N} Could not parse VLESS Encryption pair from 3x-ui response" >&2
         return 1
     fi
+
+    # Fresh installs use 1-RTT client mode (as on the live deployment): only
+    # the third segment of the client string changes; keys and the server
+    # decryption string stay untouched. The panel backend always returns
+    # 0rtt (xray vlessenc), so rewrite it here before storing.
+    if ! enc_1rtt=$(force_client_encryption_1rtt "$enc"); then
+        echo -e "${R}[ERROR]${N} Unexpected client encryption format from 3x-ui response" >&2
+        return 1
+    fi
+    enc="$enc_1rtt"
 
     VLESS_SERVER_DECRYPTION="$dec"
     VLESS_CLIENT_ENCRYPTION="$enc"
