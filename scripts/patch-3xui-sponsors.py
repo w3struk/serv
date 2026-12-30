@@ -21,7 +21,7 @@ import sys
 
 DEFAULT_BINARY = "/app/x-ui"
 
-# 3x-ui v3.10.2+ (including v3.13.0). Keep the originals byte-for-byte in sync
+# 3x-ui v3.10.2+ (including v3.13.0 and v3.13.5). Keep the originals byte-for-byte in sync
 # with internal/web/service/panel/sponsor.go; the replacements must have the
 # same byte length because the URL lives in .rodata, where a longer or shorter
 # value would shift every following string and corrupt the binary.

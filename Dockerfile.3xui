@@ -4,7 +4,7 @@
 #
 # Build args are supplied by docker-compose.yml; the default keeps a direct
 # `docker build` reproducible.
-ARG XUI_IMAGE=ghcr.io/mhsanaei/3x-ui:v3.13.0@sha256:d67f2c5eaf7e7fb137541cb747ff4879393558dc48c8d8746d085ea151c052b2
+ARG XUI_IMAGE=ghcr.io/mhsanaei/3x-ui:v3.13.5@sha256:aff6305dcc8531dbb0dd2b54f45613f0555c5dcc70f803d91a7fad778f235702
 
 FROM ${XUI_IMAGE} AS upstream
 

@@ -990,7 +990,7 @@ exit_ip() {
         -d "{}" > /dev/null || true
     rm -f "$COOKIE_FILE"
 
-    # 3x-ui v3.13.0 tests the candidate config and verifies listener readiness
+    # 3x-ui v3.13.0+ tests the candidate config and verifies listener readiness
     # before confirming the restart, so a fixed 3s sleep can race the new core.
     local runtime="" applied="" xray_up=false expected_ip="$target_ip"
     [ "$clear" = true ] && expected_ip=""
