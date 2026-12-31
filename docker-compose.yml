@@ -38,8 +38,8 @@ services:
             context: .
             dockerfile: Dockerfile.lampac
             args:
-                LAMPAC_IMAGE: ghcr.io/lampac-nextgen/lampac@sha256:1d40bef59274c5f9fcdde35e4a7edebde030c40f1120e5560ee62b1f6b5f2794
-        image: serv-lampac:1.93.2
+                LAMPAC_IMAGE: ghcr.io/lampac-nextgen/lampac@sha256:9ead06e3547a818f97d615147c847292b59cf89cebe0863f7082994174488eb2
+        image: serv-lampac:1.94.0
         pull_policy: build
         container_name: lampac
         restart: unless-stopped
