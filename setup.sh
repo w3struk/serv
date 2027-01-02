@@ -1330,7 +1330,7 @@ LAMPAC_ADMIN_IDS_JSON="[]"
 
 if [ "$LAMPAC_STATE" = "LEGACY" ]; then
     echo -e "${Y}--- Lampac: legacy TelegramAuth configuration found ---${N}"
-    echo "Upstream Lampac 1.93.2 does not use the fork's TelegramAuth.bot block."
+    echo "Upstream Lampac 1.94.0 does not use the fork's TelegramAuth.bot block."
     echo "The migration backs up config/users/database, switches to QRAuth and resets users.json."
     read -p "Migrate Lampac to upstream + QRAuth now? [Y/n]: " LAMPAC_MIGRATE
     case "${LAMPAC_MIGRATE:-y}" in
