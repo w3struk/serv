@@ -653,6 +653,13 @@ select_xhttp_inbound() {
     '
 }
 
+# Number of existing XHTTP/UDS inbounds select_xhttp_inbound would consider
+# (0 on a fresh panel). The full installer uses it to refuse adding a second
+# backend inbound with a freshly generated key pair over an existing one.
+xhttp_inbound_candidate_count() {
+    select_xhttp_inbound | jq -r '.candidateCount // 0'
+}
+
 xhttp_inbound_has_vlessenc() {
     jq -r '
         def object_or_empty:
@@ -1181,6 +1188,46 @@ def settings_obj:
     echo ""
 }
 
+# Relaunch the full interactive installer inside a tmux session so an SSH
+# disconnect does not abort a minutes-long install halfway. Only for the
+# install command, only on a real terminal, and only once (the inner run
+# sees $TMUX set and skips). Opt out with SERV_NO_TMUX=1. If tmux cannot be
+# installed, warn and continue in the current terminal.
+maybe_relaunch_in_tmux() {
+    [ "${1:-install}" = "install" ] || return 0
+    [ -z "${TMUX:-}" ] || return 0
+    [ "${SERV_NO_TMUX:-0}" != "1" ] || return 0
+    { [ -t 0 ] && [ -t 1 ]; } || return 0
+
+    if ! command -v tmux >/dev/null 2>&1; then
+        if command -v apt-get >/dev/null 2>&1; then
+            apt-get update -qq >/dev/null 2>&1 && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq tmux >/dev/null 2>&1 || true
+        elif command -v dnf >/dev/null 2>&1; then
+            dnf install -y tmux >/dev/null 2>&1 || true
+        elif command -v yum >/dev/null 2>&1; then
+            yum install -y tmux >/dev/null 2>&1 || true
+        elif command -v apk >/dev/null 2>&1; then
+            apk add --no-cache tmux >/dev/null 2>&1 || true
+        fi
+    fi
+    if ! command -v tmux >/dev/null 2>&1; then
+        echo -e "${Y}Warning:${N} tmux is not available; continuing in this terminal (an SSH disconnect will abort the install)." >&2
+        return 0
+    fi
+
+    local script_path="$SCRIPT_DIR/setup.sh"
+    if [ ! -f "$script_path" ]; then
+        script_path="/tmp/serv-setup.sh"
+        cp "$0" "$script_path" 2>/dev/null || return 0
+        chmod +x "$script_path" 2>/dev/null || true
+    fi
+
+    echo -e "${C}Launching the installer inside tmux session 'serv-setup'.${N}"
+    echo "  Reconnect after a disconnect:  tmux attach -t serv-setup"
+    echo "  Detach without stopping it:    Ctrl+B then d"
+    exec tmux new-session -A -s serv-setup "bash '$script_path'; exec bash"
+}
+
 show_help() {
     echo -e "${B}Usage:${N} $0 [command]"
     echo ""
@@ -1191,6 +1238,9 @@ show_help() {
     echo -e "  ${C}bbr${N}            ${Y}Enable BBR${N}          — load tcp_bbr and enable BBR + fq persistently"
     echo -e "  ${C}status${N}         ${Y}Show status${N}         — display current configuration"
     echo -e "  ${C}help${N}           ${Y}Show help${N}"
+    echo ""
+    echo "  The interactive installer relaunches itself inside tmux session 'serv-setup'"
+    echo "  so an SSH disconnect does not abort it (tmux attach -t serv-setup). Disable with SERV_NO_TMUX=1."
     echo ""
     echo -e "${B}Examples:${N}"
     echo -e "  $0                    # Full install"
@@ -1233,6 +1283,7 @@ case "${1:-install}" in
         exit 0
         ;;
     install)
+        maybe_relaunch_in_tmux "${1:-install}"
         ensure_jq
         ;;  # continue below
     *)
@@ -1735,6 +1786,23 @@ if ! echo "$HOSTS_PREFLIGHT_RESP" | jq_success; then
     exit 1
 fi
 echo -e "  ${G}Hosts API available${N}"
+
+# Refuse to install over an existing XHTTP backend inbound: the steps below
+# generate a fresh VLESS Encryption pair and would add a duplicate inbound
+# with different keys, which existing clients would not use.
+EXISTING_RESP=$(xui_get_json "http://127.0.0.1:2053${API_PREFIX}/panel/api/inbounds/list" || true)
+EXISTING_XHTTP_COUNT=$(printf '%s' "$EXISTING_RESP" | xhttp_inbound_candidate_count 2>/dev/null || true)
+if [ -z "$EXISTING_XHTTP_COUNT" ]; then
+    echo -e "${R}[ERROR]${N} Failed to list existing inbounds via API"
+    rm -f "$COOKIE_FILE"
+    exit 1
+fi
+if [ "$EXISTING_XHTTP_COUNT" != "0" ]; then
+    echo -e "${R}[ERROR]${N} Existing XHTTP inbound(s) found ($EXISTING_XHTTP_COUNT) — the full installer refuses to add a second backend inbound with new keys."
+    echo "  This server already has an installation. Use '$0 add-client' to add a client to the existing inbound."
+    rm -f "$COOKIE_FILE"
+    exit 1
+fi
 
 # 1. Generate VLESS Encryption pair for inbound settings.
 # 3x-ui stores both the server decryption and the client encryption strings at
